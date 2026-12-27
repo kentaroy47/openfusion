@@ -1,0 +1,15 @@
+# Build / EDA work outputs & downloaded PDK views
+work/
+benchmarks/sky130hd/pdk/
+results/*.spef
+results/*.odb
+results/*.def
+results/*.gds
+*.log
+*.err
+*.drc
+*.rpt
+*.svf
+__pycache__/
+*.pyc
+.DS_Store

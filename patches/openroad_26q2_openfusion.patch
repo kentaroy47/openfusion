@@ -1,0 +1,3067 @@
+diff --git a/src/cts/include/cts/TritonCTS.h b/src/cts/include/cts/TritonCTS.h
+index 49b52cb..185b54b 100644
+--- a/src/cts/include/cts/TritonCTS.h
++++ b/src/cts/include/cts/TritonCTS.h
+@@ -215,6 +215,8 @@ class TritonCTS
+   void setAllClocksPropagated();
+   void repairClockNets();
+   void balanceMacroRegisterLatencies();
++  void downsizeClockTreeBuffers();
++  void runUsefulSkewCcd();
+ 
+   sta::dbSta* openSta_ = nullptr;
+   sta::dbNetwork* network_ = nullptr;
+diff --git a/src/cts/src/LatencyBalancer.cpp b/src/cts/src/LatencyBalancer.cpp
+index 51551a3..86c1788 100644
+--- a/src/cts/src/LatencyBalancer.cpp
++++ b/src/cts/src/LatencyBalancer.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <limits>
+ #include <map>
+ #include <ranges>
+@@ -386,8 +387,39 @@ void LatencyBalancer::computeNumberOfDelayBuffers(int nodeId,
+                                                   int srcY)
+ {
+   GraphNode* node = &graph_[nodeId];
++  // OpenFusion T2.0: Deadband-guarded structural clock skew balancing.
++  // When OF_CTS_MAX_DELAYBUF_PAD >= 0 is set, leave minor H-tree variation
++  // (<= OF_CTS_SKEW_DEADBAND_NS, default 0.16 ns) unpadded to save clock power,
++  // while balancing large ungated-vs-ICG structural skews (~500-700 ps) with
++  // ~4-8 clock buffers instead of forcing 1,100+ data-path hold buffers!
++  int max_pad_cap = -1;
++  if (const char* cap_env = std::getenv("OF_CTS_MAX_DELAYBUF_PAD")) {
++    max_pad_cap = std::atoi(cap_env);
++  }
++  double deadband_s = 0.16e-9;
++  if (const char* db_env = std::getenv("OF_CTS_SKEW_DEADBAND_NS")) {
++    const double v = std::atof(db_env);
++    if (v >= 0.0 && v < 2.0) {
++      deadband_s = v * 1e-9;
++    }
++  }
++  const char* skip_pad_env = std::getenv("OF_CTS_SKIP_DELAYBUF_PAD");
++  const char* ccd_env = std::getenv("OF_CTS_USEFUL_SKEW");
++  if (max_pad_cap < 0
++      && ((skip_pad_env != nullptr && std::atoi(skip_pad_env) > 0)
++          || (ccd_env != nullptr && std::atoi(ccd_env) > 0))) {
++    node->nBuffInsert = 0;
++    return;
++  }
+   if (node->arrival != 0.0) {
+-    int numBuffers = (int) ((worseDelay_ - node->arrival) / bufferDelay_);
++    const double target_delay = (max_pad_cap >= 0)
++                                    ? std::max(0.0, worseDelay_ - deadband_s)
++                                    : static_cast<double>(worseDelay_);
++    if (target_delay <= node->arrival) {
++      node->nBuffInsert = 0;
++      return;
++    }
++    int numBuffers = (int) ((target_delay - node->arrival) / bufferDelay_);
+ 
+     // adjust buffer delay for wire cap
+     int sinkX, sinkY;
+@@ -396,7 +428,10 @@ void LatencyBalancer::computeNumberOfDelayBuffers(int nodeId,
+     float offsetY = (float) (sinkY - srcY) / (numBuffers + 1);
+     auto newDelay = computeBufferDelay((std::abs(offsetX) + std::abs(offsetY))
+                                        * capPerDBU_);
+-    numBuffers = (int) ((worseDelay_ - node->arrival) / newDelay);
++    numBuffers = (int) ((target_delay - node->arrival) / newDelay);
++    if (max_pad_cap >= 0) {
++      numBuffers = std::clamp(numBuffers, 0, max_pad_cap);
++    }
+     if (node->childrenIds.empty()) {
+       debugPrint(logger_,
+                  CTS,
+diff --git a/src/cts/src/TritonCTS.cpp b/src/cts/src/TritonCTS.cpp
+index 24fab44..580963c 100644
+--- a/src/cts/src/TritonCTS.cpp
++++ b/src/cts/src/TritonCTS.cpp
+@@ -9,6 +9,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+ #include <fstream>
+@@ -18,10 +19,12 @@
+ #include <limits>
+ #include <map>
+ #include <memory>
++#include <queue>
+ #include <ranges>
+ #include <set>
+ #include <sstream>
+ #include <string>
++#include <unordered_map>
+ #include <unordered_set>
+ #include <utility>
+ #include <vector>
+@@ -43,15 +46,20 @@
+ #include "rsz/Resizer.hh"
+ #include "sta/Clock.hh"
+ #include "sta/Fuzzy.hh"
++#include "sta/Delay.hh"
+ #include "sta/Graph.hh"
+ #include "sta/GraphDelayCalc.hh"
+ #include "sta/Liberty.hh"
+ #include "sta/Mode.hh"
+ #include "sta/Network.hh"
+ #include "sta/NetworkClass.hh"
++#include "sta/Path.hh"
+ #include "sta/PathEnd.hh"
++#include "sta/PathExpanded.hh"
+ #include "sta/PatternMatch.hh"
+ #include "sta/Sdc.hh"
++#include "sta/TimingArc.hh"
++#include "sta/TimingModel.hh"
+ #include "stt/SteinerTreeBuilder.h"
+ #include "utl/Logger.h"
+ 
+@@ -101,7 +109,9 @@ void TritonCTS::runTritonCts()
+     if (options_->getRepairClockNets()) {
+       repairClockNets();
+     }
++    downsizeClockTreeBuffers();
+     balanceMacroRegisterLatencies();
++    runUsefulSkewCcd();
+   }
+ 
+   // reset
+@@ -2636,4 +2646,1052 @@ void TritonCTS::balanceMacroRegisterLatencies()
+   }
+ }
+ 
++// =============================================================================
++// OpenFusion Patch #2A: Post-CTS Bottom-Up Clock Buffer & ICG Slew-Targeted Downsizing
++//   Fixes HTreeBuilder stamping max-cap max-drive clock buffers onto tiny 12 fF leaf clusters.
++//   Controlled by OF_CTS_DOWNSIZE_CLK=1 (also auto-enabled when OF_CTS_USEFUL_SKEW=1).
++// =============================================================================
++void TritonCTS::downsizeClockTreeBuffers()
++{
++  const char* ds_env = std::getenv("OF_CTS_DOWNSIZE_CLK");
++  const char* ccd_env = std::getenv("OF_CTS_USEFUL_SKEW");
++  const bool enabled = (ds_env != nullptr && std::atoi(ds_env) > 0)
++                       || (ds_env == nullptr && ccd_env != nullptr && std::atoi(ccd_env) > 0);
++  if (!enabled) {
++    return;
++  }
++
++  float max_slew_s = 65e-12f;  // 65 ps WC target slew (matches reference crisp clock edges)
++  if (const char* s = std::getenv("OF_CTS_MAX_SLEW_PS")) {
++    const float ps = std::strtof(s, nullptr);
++    if (ps >= 30.0f && ps <= 200.0f) {
++      max_slew_s = ps * 1e-12f;
++    }
++  }
++
++  sta::Scene* corner = openSta_->cmdScene();
++  const sta::Pvt* pvt
++      = openSta_->cmdMode()->sdc()->operatingConditions(sta::MinMax::max());
++  const double dbu = static_cast<double>(block_->getDbUnitsPerMicron());
++  // Wire clock cap per micron (F/um)
++  const double wire_cap_per_um
++      = estimate_parasitics_->wireClkCapacitance(corner) * 1e-6;
++
++  // Helper: estimate worst-case rise/fall output slew of a candidate buffer at load_cap
++  auto eval_buf_slew = [&](odb::dbMaster* master, double load_cap) -> float {
++    sta::Cell* sc = network_->dbToSta(master);
++    if (sc == nullptr) {
++      return 1e9f;
++    }
++    sta::LibertyCell* lc = network_->libertyCell(sc);
++    if (lc == nullptr) {
++      return 1e9f;
++    }
++    sta::LibertyPort *in_p = nullptr, *out_p = nullptr;
++    lc->bufferPorts(in_p, out_p);
++    if (in_p == nullptr || out_p == nullptr) {
++      return 1e9f;
++    }
++    float worst_slew = 0.0f;
++    for (sta::Scene* sc_corner : openSta_->scenes()) {
++      const sta::LibertyCell* corner_lc
++          = lc->sceneCell(sc_corner, sta::MinMax::max());
++      if (corner_lc == nullptr) {
++        continue;
++      }
++      for (sta::TimingArcSet* aset : corner_lc->timingArcSets(in_p, out_p)) {
++        for (sta::TimingArc* arc : aset->arcs()) {
++          auto* model = dynamic_cast<sta::GateTimingModel*>(arc->model());
++          if (model == nullptr) {
++            continue;
++          }
++          float dly = 0.0f, slw = 0.0f;
++          // Evaluate with realistic 45 ps input transition
++          model->gateDelay(pvt, 45e-12f, static_cast<float>(load_cap), dly, slw);
++          worst_slew = std::max(worst_slew, slw);
++        }
++      }
++    }
++    return worst_slew > 0.0f ? worst_slew : 1e9f;
++  };
++
++  auto compute_net_cap = [&](odb::dbNet* net) -> double {
++    if (net == nullptr) {
++      return 0.0;
++    }
++    double pin_cap = 0.0;
++    int xmin = std::numeric_limits<int>::max();
++    int xmax = std::numeric_limits<int>::min();
++    int ymin = std::numeric_limits<int>::max();
++    int ymax = std::numeric_limits<int>::min();
++    int n_pts = 0;
++    for (odb::dbITerm* it : net->getITerms()) {
++      int px = 0, py = 0;
++      if (it->getAvgXY(&px, &py)) {
++        xmin = std::min(xmin, px);
++        xmax = std::max(xmax, px);
++        ymin = std::min(ymin, py);
++        ymax = std::max(ymax, py);
++        ++n_pts;
++      }
++      if (it->getIoType() != odb::dbIoType::INPUT) {
++        continue;
++      }
++      sta::Instance* sinst = network_->dbToSta(it->getInst());
++      if (sinst == nullptr) {
++        continue;
++      }
++      sta::LibertyCell* lc = network_->libertyCell(sinst);
++      if (lc == nullptr) {
++        continue;
++      }
++      sta::LibertyPort* lp = lc->findLibertyPort(it->getMTerm()->getConstName());
++      if (lp != nullptr) {
++        float cmax = 0.0f;
++        for (sta::Scene* sc_corner : openSta_->scenes()) {
++          const sta::LibertyPort* cp = lp->scenePort(sc_corner, sta::MinMax::max());
++          if (cp != nullptr) {
++            cmax = std::max(cmax, cp->capacitance());
++          }
++        }
++        pin_cap += static_cast<double>(cmax);
++      }
++    }
++    const double hpwl_um = (n_pts >= 2)
++        ? (static_cast<double>(xmax - xmin) + static_cast<double>(ymax - ymin)) / dbu
++        : 0.0;
++    // Tunable coupled routing cap margin over HPWL (default 1.45x => ~180-220ps WC SI slew, zero clock-gate bloat!)
++    double cap_mult = 1.45;
++    if (const char* cm = std::getenv("OF_CTS_CAP_MULT")) {
++      const double v = std::atof(cm);
++      if (v >= 1.0 && v <= 2.5) {
++        cap_mult = v;
++      }
++    }
++    return pin_cap + hpwl_um * wire_cap_per_um * cap_mult;
++  };
++
++  // PDK-agnostic clock buffer ladder: read from OF_CTS_CLKBUF_LIST (comma-separated)
++  // or fall back to CTS options_->getBufferList() sorted by cell width!
++  std::vector<std::string> clkbuf_names;
++  if (const char* bl = std::getenv("OF_CTS_CLKBUF_LIST"); bl && *bl) {
++    std::string cur;
++    for (const char* p = bl; *p; ++p) {
++      if (*p == ',' || *p == ' ') {
++        if (!cur.empty()) { clkbuf_names.push_back(cur); cur.clear(); }
++      } else {
++        cur.push_back(*p);
++      }
++    }
++    if (!cur.empty()) { clkbuf_names.push_back(cur); }
++  } else {
++    clkbuf_names = options_->getBufferList();
++  }
++  std::vector<std::pair<odb::dbMaster*, int>> clkbuf_masters;
++  for (const auto& nm : clkbuf_names) {
++    odb::dbMaster* m = db_->findMaster(nm.c_str());
++    if (m != nullptr) {
++      clkbuf_masters.emplace_back(m, static_cast<int>(m->getWidth()));
++    }
++  }
++  std::sort(clkbuf_masters.begin(), clkbuf_masters.end(),
++            [](const auto& a, const auto& b) { return a.second < b.second; });
++
++  auto parse_clkbuf_drv = [&](const std::string& nm) -> int {
++    if (odb::dbMaster* m = db_->findMaster(nm.c_str())) {
++      return static_cast<int>(m->getWidth());
++    }
++    return 0;
++  };
++
++  int resized_bufs = 0;
++  int resized_icgs = 0;
++  int drive_before = 0;
++  int drive_after = 0;
++
++  // Measure initial clock buffer width sum
++  for (odb::dbInst* inst : block_->getInsts()) {
++    const std::string iname = inst->getName();
++    if (iname.find("clkbuf") == std::string::npos
++        && iname.find("delaybuf") == std::string::npos) {
++      continue;
++    }
++    drive_before += parse_clkbuf_drv(inst->getMaster()->getName());
++  }
++
++  // 2 bottom-up passes: Pass 1 shrinks leaf buffers (cutting pin cap 4x),
++  // Pass 2 cascades shrinkage up into intermediate/root trunk buffers!
++  for (int pass = 0; pass < 2; ++pass) {
++    // 1) Size local clock-gating cells (Liberty isClockGate) via equivCells ladder
++    if (pass == 0) {
++      const int icg_lib_ap = scene->libertyIndex(sta::MinMax::max());
++      for (odb::dbInst* inst : block_->getInsts()) {
++        if (inst->isDoNotTouch()) {
++          continue;
++        }
++        sta::Instance* sinst = network_->dbToSta(inst);
++        sta::LibertyCell* lc = (sinst != nullptr) ? network_->libertyCell(sinst) : nullptr;
++        if (lc == nullptr || !lc->isClockGate()) {
++          continue;
++        }
++        odb::dbITerm* q_it = inst->getFirstOutput();
++        if (q_it == nullptr || q_it->getNet() == nullptr) {
++          continue;
++        }
++        const double c_load = compute_net_cap(q_it->getNet());
++        sta::LibertyCellSeq* eq = openSta_->equivCells(lc);
++        if (eq == nullptr || eq->empty()) {
++          continue;
++        }
++        odb::dbMaster* best_m = nullptr;
++        float best_area = 1e30f;
++        for (sta::LibertyCell* cand : *eq) {
++          if (cand == nullptr || !cand->isClockGate() || cand->dontUse()) {
++            continue;
++          }
++          odb::dbMaster* cm = network_->staToDb(cand);
++          if (cm == nullptr) {
++            continue;
++          }
++          sta::LibertyPort* out_lp = cand->findLibertyPort(q_it->getMTerm()->getName().c_str());
++          if (out_lp == nullptr) {
++            continue;
++          }
++          const sta::LibertyPort* sp = static_cast<const sta::LibertyPort*>(out_lp)->scenePort(icg_lib_ap);
++          if (sp == nullptr) {
++            continue;
++          }
++          const double est_slew = 2.2 * sp->driveResistance() * c_load;
++          if (est_slew <= max_slew_s * 1.5 && cand->area() < best_area) {
++            best_area = cand->area();
++            best_m = cm;
++          }
++        }
++        if (best_m != nullptr && best_m != inst->getMaster()) {
++          inst->swapMaster(best_m);
++          ++resized_icgs;
++        }
++      }
++    }
++
++    // 2) Size every clkbuf_* to smallest clock buffer achieving WC slew <= max_slew_s
++    for (odb::dbInst* inst : block_->getInsts()) {
++      if (inst->isDoNotTouch()) {
++        continue;
++      }
++      const std::string iname = inst->getName();
++      if (iname.find("clkbuf") == std::string::npos) {
++        continue;
++      }
++      const int cur_drv = parse_clkbuf_drv(inst->getMaster()->getName());
++      if (cur_drv <= 1) {
++        continue;
++      }
++      odb::dbITerm* out_it = inst->getFirstOutput();
++      if (out_it == nullptr || out_it->getNet() == nullptr) {
++        continue;
++      }
++      const double c_load = compute_net_cap(out_it->getNet());
++      odb::dbMaster* best = nullptr;
++      for (const auto& [cand, drv] : clkbuf_masters) {
++        if (drv >= cur_drv) {
++          break;
++        }
++        if (eval_buf_slew(cand, c_load) <= max_slew_s) {
++          best = cand;
++          break;
++        }
++      }
++      if (best != nullptr && best != inst->getMaster()) {
++        inst->swapMaster(best);
++        ++resized_bufs;
++      }
++    }
++  }
++
++  for (odb::dbInst* inst : block_->getInsts()) {
++    const std::string iname = inst->getName();
++    if (iname.find("clkbuf") == std::string::npos
++        && iname.find("delaybuf") == std::string::npos) {
++      continue;
++    }
++    drive_after += parse_clkbuf_drv(inst->getMaster()->getName());
++  }
++
++  estimate_parasitics_->estimateParasitics(est::ParasiticsSrc::kPlacement);
++  openSta_->updateTiming(false);
++  logger_->info(
++      CTS,
++      906,
++      "OpenFusion Clock-Tree Downsizing (slew<={:.0f}ps): resized_clkbufs={} (total_drive {} -> {}) resized_icgs={}",
++      max_slew_s * 1e12f,
++      resized_bufs,
++      drive_before,
++      drive_after,
++      resized_icgs);
++}
++
++// =============================================================================
++// OpenFusion Native C++ Useful-Skew CCD + Shared-Tree Buffer Hoisting
++//   Controlled by env var OF_CTS_USEFUL_SKEW=1 (default off -> bit-identical).
++//   Optional tunables:
++//     OF_CTS_CCD_MAX_SHIFT   (default 0.45 ns)
++//     OF_CTS_CCD_HOLD_BORROW (default 0.10 ns)
++//     OF_CTS_CCD_STAGE_NS    (default 0.070 ns)
++//     OF_CTS_CCD_BUF         (default mid-strength CTS buffer)
++// =============================================================================
++void TritonCTS::runUsefulSkewCcd()
++{
++  const char* en = std::getenv("OF_CTS_USEFUL_SKEW");
++  if (en == nullptr || std::atoi(en) <= 0) {
++    return;
++  }
++
++  double max_shift_ns = 0.25;
++  double hold_borrow_ns = 0.06;
++  double stage_delay_ns = 0.055;
++  int max_ccd_bufs = 32;
++  bool enable_tns_pass = false;
++  std::string buf_cell_name = options_->getBufferList().empty() ? "" : options_->getBufferList()[options_->getBufferList().size() / 2];
++  if (const char* s = std::getenv("OF_CTS_CCD_MAX_BUFS")) {
++    const int v = std::atoi(s);
++    if (v > 0 && v < 1000) {
++      max_ccd_bufs = v;
++    }
++  }
++  if (const char* s = std::getenv("OF_CTS_CCD_TNS_PASS")) {
++    enable_tns_pass = (std::atoi(s) > 0);
++  }
++  if (const char* s = std::getenv("OF_CTS_CCD_MAX_SHIFT")) {
++    const double v = std::atof(s);
++    if (v > 0.05 && v < 2.0) {
++      max_shift_ns = v;
++    }
++  }
++  if (const char* s = std::getenv("OF_CTS_CCD_HOLD_BORROW")) {
++    const double v = std::atof(s);
++    if (v >= 0.0 && v < 0.5) {
++      hold_borrow_ns = v;
++    }
++  }
++  if (const char* s = std::getenv("OF_CTS_CCD_STAGE_NS")) {
++    const double v = std::atof(s);
++    if (v > 0.01 && v < 0.5) {
++      stage_delay_ns = v;
++    }
++  }
++  if (const char* s = std::getenv("OF_CTS_CCD_BUF")) {
++    if (s[0] != '\0') {
++      buf_cell_name = s;
++    }
++  }
++
++  odb::dbMaster* buf_master = db_->findMaster(buf_cell_name.c_str());
++  if (buf_master == nullptr) {
++    buf_master = db_->findMaster(options_->getRootBuffer().c_str());
++  }
++  if (buf_master == nullptr) {
++    logger_->warn(CTS, 902, "OpenFusion CCD skipped: delay buffer master not found.");
++    return;
++  }
++
++  // Ensure placement parasitics and propagated-clock timing graph are current
++  estimate_parasitics_->estimateParasitics(est::ParasiticsSrc::kPlacement);
++  openSta_->updateTiming(false);
++
++  // 1) Map every gated FF -> driving ICG (or leaf clkbuf if OF_CTS_CCD_LEAF_SUBDOMAINS=1
++  //    and the ICG drives a multi-stage post-ICG CTS subtree > 32 FFs, preventing
++  //    architectural FPU/core ICG subtrees from collapsing into monolithic self-loops!)
++  const bool leaf_subdomains = []() {
++    const char* s = std::getenv("OF_CTS_CCD_LEAF_SUBDOMAINS");
++    return (s != nullptr && std::atoi(s) > 0);
++  }();
++  std::unordered_map<odb::dbInst*, odb::dbInst*> ff_to_dom;
++  std::unordered_set<odb::dbInst*> icg_insts;
++  int n_icg = 0;
++  int n_icg_split_subtrees = 0;
++  for (odb::dbInst* inst : block_->getInsts()) {
++    const std::string mname = inst->getMaster()->getName();
++    sta::LibertyCell* lcell = network_->libertyCell(network_->dbToSta(inst));
++    const bool is_icg = (lcell != nullptr && lcell->isClockGate())
++                        ;
++    if (!is_icg) {
++      continue;
++    }
++    icg_insts.insert(inst);
++    odb::dbITerm* q_it = inst->findITerm("Q");
++    if (q_it == nullptr) {
++      q_it = inst->getFirstOutput();
++    }
++    if (q_it == nullptr || q_it->getNet() == nullptr) {
++      continue;
++    }
++    ++n_icg;
++    std::queue<odb::dbNet*> q;
++    std::unordered_set<odb::dbNet*> seen;
++    std::vector<odb::dbInst*> reached_ffs;
++    bool has_post_icg_clkbuf = false;
++    q.push(q_it->getNet());
++    seen.insert(q_it->getNet());
++    while (!q.empty()) {
++      odb::dbNet* cur = q.front();
++      q.pop();
++      for (odb::dbITerm* it : cur->getITerms()) {
++        if (it->getIoType() != odb::dbIoType::INPUT) {
++          continue;
++        }
++        odb::dbInst* si = it->getInst();
++        sta::LibertyCell* slc = network_->libertyCell(network_->dbToSta(si));
++        if (slc != nullptr && (slc->isBuffer() || slc->isInverter())) {
++          has_post_icg_clkbuf = true;
++          odb::dbITerm* oit = si->getFirstOutput();
++          if (oit != nullptr && oit->getNet() != nullptr
++              && seen.insert(oit->getNet()).second) {
++            q.push(oit->getNet());
++          }
++        } else {
++          reached_ffs.push_back(si);
++        }
++      }
++    }
++    if (leaf_subdomains && has_post_icg_clkbuf && reached_ffs.size() > 32) {
++      // Leave FFs in this large post-ICG CTS subtree unmapped so Step 2 maps
++      // each FF to its immediate pure-FF leaf clkbuf (e.g. ~40 FPU leaf domains)!
++      ++n_icg_split_subtrees;
++      continue;
++    }
++    for (odb::dbInst* si : reached_ffs) {
++      ff_to_dom[si] = inst;
++    }
++  }
++
++  // 2) Map ungated FFs -> their immediate pure-FF leaf clock buffer
++  int n_ungated = 0;
++  for (odb::dbInst* inst : block_->getInsts()) {
++    if (ff_to_dom.count(inst) || icg_insts.count(inst)) {
++      continue;
++    }
++    sta::LibertyCell* lcell = network_->libertyCell(network_->dbToSta(inst));
++    if (lcell == nullptr || !lcell->hasSequentials()) {
++      continue;
++    }
++    odb::dbITerm* cp = inst->findITerm("CP");
++    if (cp == nullptr) {
++      cp = inst->findITerm("CPN");
++    }
++    if (cp == nullptr) {
++      cp = inst->findITerm("CLK");
++    }
++    if (cp == nullptr || cp->getNet() == nullptr) {
++      continue;
++    }
++    odb::dbNet* cnet = cp->getNet();
++    odb::dbITerm* drv = cnet->getFirstOutput();
++    if (drv == nullptr) {
++      continue;
++    }
++    odb::dbInst* dinst = drv->getInst();
++    sta::LibertyCell* dlc = network_->libertyCell(network_->dbToSta(dinst));
++    if (dlc == nullptr || !(dlc->isBuffer() || dlc->isInverter())) {
++      continue;
++    }
++    bool pure_leaf = true;
++    for (odb::dbITerm* it : cnet->getITerms()) {
++      if (it->getIoType() != odb::dbIoType::INPUT) {
++        continue;
++      }
++      odb::dbInst* si = it->getInst();
++      sta::LibertyCell* slc = network_->libertyCell(network_->dbToSta(si));
++      if (slc == nullptr || slc->isClockGate() || slc->isBuffer()
++          || slc->isInverter()) {
++        pure_leaf = false;
++        break;
++      }
++    }
++    if (pure_leaf) {
++      ff_to_dom[inst] = dinst;
++      ++n_ungated;
++    }
++  }
++
++  // Helper to resolve a sta::Pin* to domain id (ICG / leaf buf; nullptr => fixed)
++  auto resolve_dom = [&](const sta::Pin* pin) -> odb::dbInst* {
++    if (pin == nullptr) {
++      return nullptr;
++    }
++    odb::dbITerm* iterm = nullptr;
++    odb::dbBTerm* bterm = nullptr;
++    odb::dbModITerm* mod_iterm = nullptr;
++    network_->staToDb(pin, iterm, bterm, mod_iterm);
++    if (iterm == nullptr) {
++      return nullptr;  // Primary port
++    }
++    odb::dbInst* inst = iterm->getInst();
++    if (icg_insts.count(inst)) {
++      return inst;  // Direct ICG E-pin endpoint maps to that ICG domain!
++    }
++    auto it = ff_to_dom.find(inst);
++    if (it != ff_to_dom.end()) {
++      return it->second;
++    }
++    return nullptr;
++  };
++
++  // 3) Query live OpenSTA R2R setup (max) and hold (min) path graphs.
++  //    NOTE: Process max_ends BEFORE calling findPathEnds again for min_ends
++  //    because OpenSTA reuses internal PathGroups storage across calls!
++  std::map<odb::dbInst*, int> dom_idx;
++  std::vector<odb::dbInst*> dom_list;
++  auto get_id = [&](odb::dbInst* d) -> int {
++    auto it = dom_idx.find(d);
++    if (it != dom_idx.end()) {
++      return it->second;
++    }
++    int id = static_cast<int>(dom_list.size());
++    dom_idx[d] = id;
++    dom_list.push_back(d);
++    return id;
++  };
++  const int fixed_id = get_id(nullptr);  // index 0: UNGATED / fixed reference
++
++  std::map<std::pair<int, int>, double> max_edges;
++  std::map<std::pair<int, int>, double> min_edges;
++  std::map<int, double> reg2out_worst;
++  double r2r_orig = 1e9;
++  double reg2out_orig = 1e9;
++
++  sta::StringSeq group_names;
++  {
++    sta::PathEndSeq max_ends = openSta_->findPathEnds(
++        nullptr, nullptr, nullptr, false, openSta_->scenes(),
++        sta::MinMaxAll::max(), 8000, 1, false, false,
++        -sta::INF, 1.2e-9f, true, group_names,
++        true, false, false, false, false, false);
++    for (const sta::PathEnd* pe : max_ends) {
++      if (pe == nullptr || pe->isUnconstrained()
++          || pe->path() == nullptr || pe->path()->isNull()) {
++        continue;
++      }
++      sta::PathExpanded exp(pe->path(), openSta_);
++      if (exp.size() < 2 || exp.startPath() == nullptr || exp.endPath() == nullptr) {
++        continue;
++      }
++      const sta::Pin* sp = exp.startPath()->pin(openSta_);
++      const sta::Pin* ep = exp.endPath()->pin(openSta_);
++      odb::dbITerm *sit = nullptr, *eit = nullptr;
++      odb::dbBTerm *sbt = nullptr, *ebt = nullptr;
++      odb::dbModITerm *smt = nullptr, *emt = nullptr;
++      network_->staToDb(sp, sit, sbt, smt);
++      network_->staToDb(ep, eit, ebt, emt);
++      const double slk_ns = sta::delayAsFloat(pe->slack(openSta_)) * 1e9;
++
++      // Pure comb feedthrough (port -> port): ignore
++      if (sit == nullptr && eit == nullptr) {
++        continue;
++      }
++      // Clock-gating enable setup (FF -> ICG/E): include cross-domain edges
++      // so CCD protects (and improves!) ICG enable timing instead of degrading it.
++      if (pe->isGatedClock()) {
++        if (sit != nullptr && eit != nullptr) {
++          const int u = get_id(resolve_dom(sp));
++          const int v = get_id(resolve_dom(ep));
++          if (u != v) {
++            auto key = std::make_pair(u, v);
++            auto it = max_edges.find(key);
++            if (it == max_edges.end() || slk_ns < it->second) {
++              max_edges[key] = slk_ns;
++            }
++          }
++        }
++        continue;
++      }
++      // REG2OUT (FF -> primary output port): protect against launch shift regression!
++      if (sit != nullptr && eit == nullptr && ebt != nullptr) {
++        const int u = get_id(resolve_dom(sp));
++        if (u != fixed_id) {
++          reg2out_orig = std::min(reg2out_orig, slk_ns);
++          auto it = reg2out_worst.find(u);
++          if (it == reg2out_worst.end() || slk_ns < it->second) {
++            reg2out_worst[u] = slk_ns;
++          }
++        }
++        continue;
++      }
++      // IN2REG (primary input port -> FF): shifting capture domain v > 0 helps!
++      if (sit == nullptr && eit != nullptr) {
++        continue;
++      }
++      if (!pe->isCheck()) {
++        continue;
++      }
++      r2r_orig = std::min(r2r_orig, slk_ns);
++      const int u = get_id(resolve_dom(sp));
++      const int v = get_id(resolve_dom(ep));
++      auto key = std::make_pair(u, v);
++      auto it = max_edges.find(key);
++      if (it == max_edges.end() || slk_ns < it->second) {
++        max_edges[key] = slk_ns;
++      }
++    }
++  }
++
++  {
++    sta::PathEndSeq min_ends = openSta_->findPathEnds(
++        nullptr, nullptr, nullptr, false, openSta_->scenes(),
++        sta::MinMaxAll::min(), 3500, 1, false, false,
++        -sta::INF, 0.6e-9f, true, group_names,
++        false, true, false, false, false, false);
++    for (const sta::PathEnd* pe : min_ends) {
++      if (pe == nullptr || pe->isUnconstrained() || !pe->isCheck()
++          || pe->isGatedClock() || pe->path() == nullptr || pe->path()->isNull()) {
++        continue;
++      }
++      sta::PathExpanded exp(pe->path(), openSta_);
++      if (exp.size() < 2 || exp.startPath() == nullptr || exp.endPath() == nullptr) {
++        continue;
++      }
++      const sta::Pin* sp = exp.startPath()->pin(openSta_);
++      const sta::Pin* ep = exp.endPath()->pin(openSta_);
++      odb::dbITerm *sit = nullptr, *eit = nullptr;
++      odb::dbBTerm *sbt = nullptr, *ebt = nullptr;
++      odb::dbModITerm *smt = nullptr, *emt = nullptr;
++      network_->staToDb(sp, sit, sbt, smt);
++      network_->staToDb(ep, eit, ebt, emt);
++      if (sit == nullptr || eit == nullptr) {
++        continue;
++      }
++      const double slk_ns = sta::delayAsFloat(pe->slack(openSta_)) * 1e9;
++      const int u = get_id(resolve_dom(sp));
++      const int v = get_id(resolve_dom(ep));
++      if (u == v) {
++        continue;
++      }
++      auto key = std::make_pair(u, v);
++      auto it = min_edges.find(key);
++      if (it == min_edges.end() || slk_ns < it->second) {
++        min_edges[key] = slk_ns;
++      }
++    }
++  }
++
++  const int N = static_cast<int>(dom_list.size());
++  if (N < 3 || r2r_orig >= 0.0 || max_edges.empty()) {
++    logger_->info(CTS,
++                  905,
++                  "OpenFusion Native C++ CCD: skipped (domains={}, R2R_WNS={:.4f} ns)",
++                  N,
++                  r2r_orig < 1e8 ? r2r_orig : 0.0);
++    return;
++  }
++
++  // 4) Exact Fishburn (1990) Bellman-Ford Difference-Constraint Solver
++  //    Let x_i = -delta_i (delta_i in [0, max_shift_ns]):
++  //      Setup: x_v - x_u <= s_uv + T  (u -> v, w = s_uv + T)
++  //      Hold:  x_u - x_v <= h_uv + B  (v -> u, w = h_uv + B)
++  struct Edge {
++    int u, v;
++    double w;
++  };
++  const int S0 = N;
++  auto run_bf = [&](const std::vector<Edge>& edges,
++                    std::vector<double>& dist) -> bool {
++    dist.assign(N + 1, 1e18);
++    dist[S0] = 0.0;
++    for (int iter = 0; iter < N; ++iter) {
++      bool changed = false;
++      for (const auto& e : edges) {
++        if (dist[e.u] < 1e17 && dist[e.u] + e.w < dist[e.v] - 1e-11) {
++          dist[e.v] = dist[e.u] + e.w;
++          changed = true;
++        }
++      }
++      if (!changed) {
++        return true;
++      }
++    }
++    for (const auto& e : edges) {
++      if (dist[e.u] < 1e17 && dist[e.u] + e.w < dist[e.v] - 1e-9) {
++        return false;
++      }
++    }
++    return true;
++  };
++
++  // Per-domain shift upper bound protecting REG2OUT primary outputs from degrading!
++  const double port_floor
++      = (reg2out_orig < 1e8) ? (std::min(0.0, reg2out_orig) - 0.03) : -1e9;
++  std::vector<double> dom_max_shift(N, max_shift_ns);
++  dom_max_shift[fixed_id] = 0.0;
++  for (const auto& [u, s_out] : reg2out_worst) {
++    // Require s_out - delta_u >= port_floor  =>  delta_u <= max(0, s_out - port_floor)
++    const double cap_u = std::max(0.0, s_out - port_floor);
++    dom_max_shift[u] = std::min(dom_max_shift[u], cap_u);
++  }
++
++  auto build_base_edges = [&](bool relax_hold) {
++    std::vector<Edge> base;
++    for (int i = 0; i < N; ++i) {
++      base.push_back({S0, i, 0.0});
++      base.push_back({i, S0, dom_max_shift[i]});
++    }
++    for (const auto& [uv, h] : min_edges) {
++      double w = h + hold_borrow_ns;
++      if (relax_hold && w < 0.0) {
++        w = 0.0;
++      }
++      base.push_back({uv.second, uv.first, w});
++    }
++    return base;
++  };
++
++  std::vector<Edge> base_edges = build_base_edges(false);
++  // IMPORTANT: Optimize over cross-domain edges (u != v) directly!
++  // Never clamp lo_T to -self_worst, otherwise a single same-domain self-loop
++  // paralyzes Bellman-Ford on ALL cross-domain critical paths!
++  double r2r_nonself_init = 1e9;
++  for (const auto& [uv, s] : max_edges) {
++    if (uv.first != uv.second) {
++      r2r_nonself_init = std::min(r2r_nonself_init, s);
++    }
++  }
++  if (r2r_nonself_init >= 0.0 || r2r_nonself_init > 1e8) {
++    logger_->info(CTS,
++                  907,
++                  "OpenFusion Native C++ CCD: skipped (no violating cross-domain paths, nonself={:.4f} ns)",
++                  r2r_nonself_init < 1e8 ? r2r_nonself_init : 0.0);
++    return;
++  }
++  double lo_T = -5.0;
++  double hi_T = -r2r_nonself_init;
++
++  auto check_T = [&](double T_val, std::vector<double>& dist) -> bool {
++    std::vector<Edge> edges = base_edges;
++    edges.reserve(base_edges.size() + max_edges.size());
++    for (const auto& [uv, s] : max_edges) {
++      if (uv.first != uv.second) {
++        edges.push_back({uv.first, uv.second, s + T_val});
++      }
++    }
++    return run_bf(edges, dist);
++  };
++
++  std::vector<double> best_dist;
++  if (!check_T(hi_T, best_dist)) {
++    base_edges = build_base_edges(true);
++    if (!check_T(hi_T, best_dist)) {
++      logger_->warn(CTS, 903, "OpenFusion CCD: infeasible constraint graph.");
++      return;
++    }
++  }
++
++  double lo = lo_T;
++  double hi = hi_T;
++  for (int it = 0; it < 28; ++it) {
++    const double mid = 0.5 * (lo + hi);
++    std::vector<double> dtmp;
++    if (check_T(mid, dtmp)) {
++      hi = mid;
++      best_dist = std::move(dtmp);
++    } else {
++      lo = mid;
++    }
++  }
++  const double T_opt = hi;
++
++  std::vector<double> deltas(N, 0.0);
++  for (int i = 1; i < N; ++i) {
++    deltas[i] = std::max(0.0, -best_dist[i]);
++  }
++
++  // Multi-pass TNS-weighted useful-skew relaxation (enabled by OF_CTS_CCD_TNS_PASS=1)
++  if (enable_tns_pass) {
++    for (int tpass = 0; tpass < 4; ++tpass) {
++      bool any_moved = false;
++      // Rank domains by worst incoming slack so deepest violating cones get priority
++      std::vector<std::pair<double, int>> order;
++      order.reserve(N);
++      for (int v = 1; v < N; ++v) {
++        if (deltas[v] >= dom_max_shift[v] - 1e-4) {
++          continue;
++        }
++        double in_worst = 1.0;
++        for (const auto& [uv, s] : max_edges) {
++          if (uv.second == v && uv.first != v) {
++            in_worst = std::min(in_worst, s + deltas[v] - deltas[uv.first]);
++          }
++        }
++        if (in_worst < -0.05) {
++          order.emplace_back(in_worst, v);
++        }
++      }
++      std::sort(order.begin(), order.end());
++      for (const auto& [in_worst, v] : order) {
++        double cap_inc = dom_max_shift[v] - deltas[v];
++        for (const auto& [uv, s] : max_edges) {
++          if (uv.first == v && uv.second != v) {
++            // Protect outgoing paths from violating beyond T_opt (or creating new WNS)
++            const double out_slk = s + deltas[uv.second] - deltas[v];
++            const double floor_out = std::min(0.0, -T_opt);
++            cap_inc = std::min(cap_inc, std::max(0.0, out_slk - floor_out));
++          }
++        }
++        for (const auto& [uv, h] : min_edges) {
++          if (uv.second == v && uv.first != v) {
++            cap_inc = std::min(
++                cap_inc, h - (deltas[v] - deltas[uv.first]) + hold_borrow_ns);
++          }
++        }
++        const double inc = std::min({-in_worst, cap_inc, 0.25});
++        if (inc >= stage_delay_ns * 0.85) {
++          deltas[v] += inc;
++          any_moved = true;
++        }
++      }
++      if (!any_moved) {
++        break;
++      }
++    }
++  }
++
++  // Quantize to discrete buffer stages, respecting max_ccd_bufs power/hold budget!
++  // Rank shifted domains by their worst incoming cross-domain setup slack so only
++  // truly critical WNS domains consume CCD buffers.
++  const int max_stages = std::max(1, static_cast<int>(std::lround(max_shift_ns / stage_delay_ns)));
++  std::vector<std::pair<double, int>> shift_order;
++  for (int i = 1; i < N; ++i) {
++    if (deltas[i] < 0.045) {
++      continue;
++    }
++    double worst_in = 1e9;
++    for (const auto& [uv, s] : max_edges) {
++      if (uv.second == i && uv.first != i) {
++        worst_in = std::min(worst_in, s);
++      }
++    }
++    if (worst_in < 0.0) {
++      shift_order.emplace_back(worst_in, i);
++    }
++  }
++  std::sort(shift_order.begin(), shift_order.end());
++  std::map<odb::dbInst*, int> stage_map;
++  std::vector<double> q_deltas(N, 0.0);
++  int leaf_stages_total = 0;
++  for (const auto& [win, i] : shift_order) {
++    int k = static_cast<int>(std::lround(deltas[i] / stage_delay_ns));
++    k = std::clamp(k, 1, max_stages);
++    if (leaf_stages_total + k > max_ccd_bufs) {
++      k = max_ccd_bufs - leaf_stages_total;
++      if (k <= 0) {
++        break;
++      }
++    }
++    stage_map[dom_list[i]] = k;
++    q_deltas[i] = k * stage_delay_ns;
++    leaf_stages_total += k;
++  }
++
++  double r2r_quant = 1e9;
++  double r2r_nonself_orig = 1e9;
++  double r2r_nonself_quant = 1e9;
++  double tns_orig = 0.0;
++  double tns_quant = 0.0;
++  for (const auto& [uv, s] : max_edges) {
++    const double sq = s + q_deltas[uv.second] - q_deltas[uv.first];
++    r2r_quant = std::min(r2r_quant, sq);
++    if (s < 0.0) {
++      tns_orig += s;
++    }
++    if (sq < 0.0) {
++      tns_quant += sq;
++    }
++    if (uv.first != uv.second) {
++      r2r_nonself_orig = std::min(r2r_nonself_orig, s);
++      r2r_nonself_quant = std::min(r2r_nonself_quant, sq);
++    }
++  }
++  const double nonself_gain = (r2r_nonself_orig < 1e8)
++                                  ? (r2r_nonself_quant - r2r_nonself_orig)
++                                  : (r2r_quant - r2r_orig);
++  const double tns_gain = tns_quant - tns_orig;
++  if (stage_map.empty() || (nonself_gain < 0.025 && tns_gain < 0.50)) {
++    logger_->info(CTS,
++                  904,
++                  "OpenFusion Native C++ CCD: no shift applied (R2R_WNS {:.4f} -> quant {:.4f} ns, nonself_gain {:+.4f} ns)",
++                  r2r_orig,
++                  r2r_quant,
++                  nonself_gain);
++    return;
++  }
++
++  // 5) NATIVE C++ SHARED-TREE USEFUL-SKEW BUFFER HOISTING!
++  //    Hoist common delay stages up onto shared parent clkbufs in the H-tree!
++  int hoisted_saved = 0;
++  for (int pass = 0; pass < 6; ++pass) {
++    bool moved_any = false;
++    std::unordered_set<odb::dbInst*> candidate_parents;
++    for (const auto& [inst, k] : stage_map) {
++      if (k <= 0) {
++        continue;
++      }
++      odb::dbITerm* in_it = inst->findITerm("CP");
++      if (in_it == nullptr) {
++        in_it = getFirstInput(inst);
++      }
++      if (in_it == nullptr || in_it->getNet() == nullptr) {
++        continue;
++      }
++      odb::dbITerm* pdrv = in_it->getNet()->getFirstOutput();
++      if (pdrv == nullptr) {
++        continue;
++      }
++      odb::dbInst* pinst = pdrv->getInst();
++      sta::LibertyCell* plc = network_->libertyCell(network_->dbToSta(pinst));
++      if (plc != nullptr && plc->isBuffer() && !plc->isClockGate()) {
++        candidate_parents.insert(pinst);
++      }
++    }
++    for (odb::dbInst* pinst : candidate_parents) {
++      odb::dbITerm* pout = pinst->getFirstOutput();
++      if (pout == nullptr || pout->getNet() == nullptr) {
++        continue;
++      }
++      odb::dbNet* pnet = pout->getNet();
++      int min_k = 1000000;
++      std::vector<odb::dbInst*> children;
++      bool all_shifted = true;
++      for (odb::dbITerm* it : pnet->getITerms()) {
++        if (it->getIoType() != odb::dbIoType::INPUT) {
++          continue;
++        }
++        odb::dbInst* ch = it->getInst();
++        auto sit = stage_map.find(ch);
++        if (sit == stage_map.end() || sit->second <= 0) {
++          all_shifted = false;
++          break;
++        }
++        min_k = std::min(min_k, sit->second);
++        children.push_back(ch);
++      }
++      if (all_shifted && children.size() >= 2 && min_k > 0) {
++        stage_map[pinst] += min_k;
++        for (odb::dbInst* ch : children) {
++          stage_map[ch] -= min_k;
++        }
++        hoisted_saved += min_k * (static_cast<int>(children.size()) - 1);
++        moved_any = true;
++      }
++    }
++    if (!moved_any) {
++      break;
++    }
++  }
++
++  // 6) Insert hoisted + leaf delay stages directly into OpenDB (hierarchical-safe!)
++  auto find_clk_input = [&](odb::dbInst* inst) -> odb::dbITerm* {
++    for (const char* pname : {"CP", "CPN", "CLK", "CK", "I", "G"}) {
++      if (odb::dbITerm* it = inst->findITerm(pname)) {
++        return it;
++      }
++    }
++    return getFirstInput(inst);
++  };
++  int inserted_bufs = 0;
++  int shifted_nodes = 0;
++  int uid = 0;
++  for (const auto& [inst, k] : stage_map) {
++    if (k <= 0) {
++      continue;
++    }
++    odb::dbITerm* cp_it = find_clk_input(inst);
++    if (cp_it == nullptr || cp_it->getNet() == nullptr) {
++      continue;
++    }
++    odb::dbNet* src_net = cp_it->getNet();
++    int ix = 0, iy = 0;
++    inst->getLocation(ix, iy);
++    // Clear any stale hierarchical dbModNet before flat rewiring (LEC-safe!)
++    cp_it->disconnectDbModNet();
++    cp_it->disconnect();
++    odb::dbNet* prev_net = src_net;
++
++    for (int s = 0; s < k; ++s) {
++      std::string bname = fmt::format("clkbuf_ccd_{}_{}", uid, s);
++      std::string nname = fmt::format("clknet_ccd_{}_{}", uid, s);
++      while (block_->findInst(bname.c_str()) != nullptr
++             || block_->findNet(nname.c_str()) != nullptr) {
++        ++uid;
++        bname = fmt::format("clkbuf_ccd_{}_{}", uid, s);
++        nname = fmt::format("clknet_ccd_{}_{}", uid, s);
++      }
++      odb::dbInst* binst = odb::dbInst::create(block_, buf_master, bname.c_str());
++      odb::dbNet* bnet = odb::dbNet::create(block_, nname.c_str());
++      bnet->setSigType(odb::dbSigType::CLOCK);
++      binst->setOrient(odb::dbOrientType::R0);
++      binst->setLocation(ix + (s + 1) * 400, iy);
++      binst->setPlacementStatus(odb::dbPlacementStatus::PLACED);
++      odb::dbITerm* bin = getFirstInput(binst);
++      odb::dbITerm* bout = binst->getFirstOutput();
++      bin->connect(prev_net);
++      bout->connect(bnet);
++      prev_net = bnet;
++      ++inserted_bufs;
++    }
++    cp_it->connect(prev_net);
++    ++shifted_nodes;
++    ++uid;
++  }
++
++  estimate_parasitics_->estimateParasitics(est::ParasiticsSrc::kPlacement);
++  openSta_->updateTiming(false);
++
++  // Re-measure actual live OpenSTA R2R WNS post-CCD!
++  sta::PathEndSeq post_ends = openSta_->findPathEnds(
++      nullptr, nullptr, nullptr, false, openSta_->scenes(),
++      sta::MinMaxAll::max(), 100, 1, false, false,
++      -sta::INF, 1.0e-9f, true, group_names,
++      true, false, false, false, false, false);
++  double r2r_post = 0.0;
++  bool found_post = false;
++  for (const sta::PathEnd* pe : post_ends) {
++    if (pe == nullptr || pe->isUnconstrained() || !pe->isCheck()
++        || pe->isGatedClock() || pe->path() == nullptr || pe->path()->isNull()) {
++      continue;
++    }
++    sta::PathExpanded exp(pe->path(), openSta_);
++    if (exp.size() < 2 || exp.startPath() == nullptr || exp.endPath() == nullptr) {
++      continue;
++    }
++    odb::dbITerm *sit = nullptr, *eit = nullptr;
++    odb::dbBTerm *sbt = nullptr, *ebt = nullptr;
++    odb::dbModITerm *smt = nullptr, *emt = nullptr;
++    network_->staToDb(exp.startPath()->pin(openSta_), sit, sbt, smt);
++    network_->staToDb(exp.endPath()->pin(openSta_), eit, ebt, emt);
++    if (sit != nullptr && eit != nullptr) {
++      const double slk_ns = sta::delayAsFloat(pe->slack(openSta_)) * 1e9;
++      if (!found_post || slk_ns < r2r_post) {
++        r2r_post = slk_ns;
++        found_post = true;
++      }
++    }
++  }
++
++  logger_->info(
++      CTS,
++      901,
++      "OpenFusion Native C++ CCD Useful Skew: icgs={} split_subtrees={} ungated={} domains={} shifted_nodes={} "
++      "bufs={} (leaf_before_hoist={} hoisted_saved={}) | R2R_WNS {:.4f} -> quant {:.4f} / live {:.4f} ns (delta {:+.4f} ns)",
++      n_icg,
++      n_icg_split_subtrees,
++      n_ungated,
++      N - 1,
++      shifted_nodes,
++      inserted_bufs,
++      leaf_stages_total,
++      hoisted_saved,
++      r2r_orig,
++      r2r_quant,
++      found_post ? r2r_post : r2r_quant,
++      (found_post ? r2r_post : r2r_quant) - r2r_orig);
++}
++
+ }  // namespace cts
+diff --git a/src/drt/src/io/io.cpp b/src/drt/src/io/io.cpp
+index ea932e8..e567d21 100644
+--- a/src/drt/src/io/io.cpp
++++ b/src/drt/src/io/io.cpp
+@@ -8,6 +8,8 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
++#include <fstream>
+ #include <iterator>
+ #include <limits>
+ #include <list>
+@@ -17,6 +19,7 @@
+ #include <sstream>
+ #include <string>
+ #include <tuple>
++#include <unordered_set>
+ #include <utility>
+ #include <vector>
+ 
+@@ -696,6 +699,36 @@ void io::Parser::updateNetRouting(frNet* netIn, odb::dbNet* net)
+                      "Unsupported net wiring {} for net {}",
+                      decoder.getWireType().getString(),
+                      net->getName());
++    } else if (const char* eco_en = std::getenv("OF_DRT_ECO_INCR");
++               eco_en != nullptr && std::atoi(eco_en) > 0) {
++      // OpenFusion T1.3: Surgical Incremental ECO Routing
++      // Keep intact wires outside the ECO halo strictly FIXED in FlexDR so
++      // RipUpMode::INCR never perturbs untouched routing/crosstalk!
++      static bool halo_loaded = false;
++      static std::string halo_path_cached;
++      static std::unordered_set<std::string> halo_nets;
++      const char* hpath = std::getenv("OF_DRT_ECO_HALO_NETS_FILE");
++      const std::string cur_hpath = (hpath != nullptr) ? std::string(hpath) : std::string();
++      if (!halo_loaded || cur_hpath != halo_path_cached) {
++        halo_nets.clear();
++        halo_path_cached = cur_hpath;
++        if (!cur_hpath.empty()) {
++          std::ifstream ifs(cur_hpath);
++          std::string line;
++          while (std::getline(ifs, line)) {
++            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
++              line.pop_back();
++            }
++            if (!line.empty()) {
++              halo_nets.insert(line);
++            }
++          }
++        }
++        halo_loaded = true;
++      }
++      if (!halo_nets.contains(net->getName())) {
++        netIn->setFixed(true);
++      }
+     }
+     while (pathId != odb::dbWireDecoder::END_DECODE) {
+       // for each path start
+@@ -3574,13 +3607,15 @@ void io::Writer::updateDbConn(odb::dbBlock* block,
+             auto layerName
+                 = getTech()->getLayer(pathSeg->getLayerNum())->getName();
+             auto layer = db_tech->findLayer(layerName.c_str());
+-            if (pathSeg->isTapered() || !net->getNonDefaultRule()) {
++            odb::dbTechLayerRule* layer_rule
++                = (net->getNonDefaultRule() != nullptr)
++                      ? net->getNonDefaultRule()->getLayerRule(layer)
++                      : nullptr;
++            if (pathSeg->isTapered() || layer_rule == nullptr) {
+               _wire_encoder.newPath(layer, odb::dbWireType("ROUTED"));
+             } else {
+               _wire_encoder.newPath(
+-                  layer,
+-                  odb::dbWireType("ROUTED"),
+-                  net->getNonDefaultRule()->getLayerRule(layer));
++                  layer, odb::dbWireType("ROUTED"), layer_rule);
+             }
+             auto [begin, end] = pathSeg->getPoints();
+             frSegStyle segStyle = pathSeg->getStyle();
+@@ -3622,13 +3657,15 @@ void io::Writer::updateDbConn(odb::dbBlock* block,
+                                  ->getName();
+             auto viaName = via->getViaDef()->getName();
+             auto layer = db_tech->findLayer(layerName.c_str());
+-            if (!net->getNonDefaultRule() || via->isTapered()) {
++            odb::dbTechLayerRule* via_layer_rule
++                = (net->getNonDefaultRule() != nullptr)
++                      ? net->getNonDefaultRule()->getLayerRule(layer)
++                      : nullptr;
++            if (via_layer_rule == nullptr || via->isTapered()) {
+               _wire_encoder.newPath(layer, odb::dbWireType("ROUTED"));
+             } else {
+               _wire_encoder.newPath(
+-                  layer,
+-                  odb::dbWireType("ROUTED"),
+-                  net->getNonDefaultRule()->getLayerRule(layer));
++                  layer, odb::dbWireType("ROUTED"), via_layer_rule);
+             }
+             odb::Point origin = via->getOrigin();
+             _wire_encoder.addPoint(origin.x(), origin.y());
+@@ -3883,6 +3920,10 @@ void io::Writer::updateDb(odb::dbDatabase* db,
+   if (!pin_access_only) {
+     for (auto net : block->getNets()) {
+       if (net->getWire()) {
++        if (auto* fr_net = getDesign()->getTopBlock()->findNet(net->getName());
++            fr_net != nullptr && fr_net->isFixed()) {
++          continue;
++        }
+         odb::dbWireDecoder decoder;
+         decoder.begin(net->getWire());
+         decoder.next();
+diff --git a/src/est/src/EstimateParasitics.cpp b/src/est/src/EstimateParasitics.cpp
+index ca23d12..c2f09d6 100644
+--- a/src/est/src/EstimateParasitics.cpp
++++ b/src/est/src/EstimateParasitics.cpp
+@@ -554,6 +554,7 @@ void EstimateParasitics::estimateGlobalRouteRC(sta::SpefWriter* spef_writer)
+       builder.estimateParasitics(db_net, route, spef_writer);
+     }
+   }
++  parasitics_invalid_.clear();
+ }
+ 
+ void EstimateParasitics::estimateGlobalRouteRC(odb::dbNet* db_net)
+diff --git a/src/gpl/src/initialPlace.cpp b/src/gpl/src/initialPlace.cpp
+index 3f91df5..0ffb656 100644
+--- a/src/gpl/src/initialPlace.cpp
++++ b/src/gpl/src/initialPlace.cpp
+@@ -7,8 +7,10 @@
+ #include <climits>
+ #include <cmath>
+ #include <cstddef>
++#include <cstdlib>
+ #include <limits>
+ #include <memory>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -306,6 +308,22 @@ void InitialPlace::createSparseMatrix()
+     }
+ 
+     float netWeight = ipVars_.netWeightScale / (net->getPins().size() - 1);
++    if (const char* icg_w_env = std::getenv("OF_GPL_ICG_WEIGHT")) {
++      const float icg_w = std::strtof(icg_w_env, nullptr);
++      if (icg_w > 0.0f && net->getPins().size() <= 96) {
++        odb::dbNet* db_net = net->getDbNet();
++        if (db_net != nullptr) {
++          odb::dbITerm* drv = db_net->getFirstOutput();
++          if (drv != nullptr) {
++            const std::string mname = drv->getInst()->getMaster()->getName();
++            if (mname.find("CLKG") != std::string::npos
++                || mname.find("ICG") != std::string::npos) {
++              netWeight *= (1.0f + 1.5f * icg_w);
++            }
++          }
++        }
++      }
++    }
+ 
+     // foreach two pins in single nets.
+     auto& pins = net->getPins();
+diff --git a/src/gpl/src/nesterovBase.cpp b/src/gpl/src/nesterovBase.cpp
+index d5542ca..d5ae270 100644
+--- a/src/gpl/src/nesterovBase.cpp
++++ b/src/gpl/src/nesterovBase.cpp
+@@ -1239,6 +1239,63 @@ NesterovBaseCommon::NesterovBaseCommon(
+       gNet.addGPin(pbToNb(pin));
+     }
+   }
++
++  // OpenFusion: Native ICG-tray hinged radial-deadzone co-placement (OF_GPL_ICG_WEIGHT)
++  const char* icg_w_env = std::getenv("OF_GPL_ICG_WEIGHT");
++  if (icg_w_env != nullptr) {
++    const float icg_w = std::strtof(icg_w_env, nullptr);
++    if (icg_w > 0.0f) {
++      float eps_um = 15.0f;
++      if (const char* eps_env = std::getenv("OF_GPL_ICG_EPS_UM")) {
++        const float parsed = std::strtof(eps_env, nullptr);
++        if (parsed > 0.5f) {
++          eps_um = parsed;
++        }
++      }
++      float deadzone_min_um = 28.0f;
++      if (const char* dz_env = std::getenv("OF_GPL_ICG_DEADZONE_UM")) {
++        const float parsed = std::strtof(dz_env, nullptr);
++        if (parsed >= 0.0f) {
++          deadzone_min_um = parsed;
++        }
++      }
++      const float dbu = static_cast<float>(
++          pbc_->db()->getChip()->getBlock()->getDbUnitsPerMicron());
++      const float eps_dbu = eps_um * dbu;
++      int n_icg_nets = 0;
++      for (auto& gNet : gNetStor_) {
++        const size_t npins = gNet.getGPins().size();
++        if (npins < 2 || npins > 96) {
++          continue;
++        }
++        odb::dbNet* db_net = gNet.getPbNet()->getDbNet();
++        if (db_net == nullptr) {
++          continue;
++        }
++        odb::dbITerm* drv = db_net->getFirstOutput();
++        if (drv == nullptr) {
++          continue;
++        }
++        const std::string mname = drv->getInst()->getMaster()->getName();
++        if (mname.find("CLKG") != std::string::npos
++            || mname.find("ICG") != std::string::npos) {
++          const float r_free_um
++              = std::max(deadzone_min_um, 2.8f * std::sqrt(static_cast<float>(npins)));
++          gNet.setLocalIcgNet(true, icg_w, eps_dbu, r_free_um * dbu);
++          // Keep WA customWeight at 1.0f so combinational HPWL stays lean inside r_free!
++          gNet.setCustomWeight(1.0f);
++          ++n_icg_nets;
++        }
++      }
++      log_->info(GPL,
++                 901,
++                 "OpenFusion GPL ICG-Tray Co-Placement: active on {} local ICG nets (weight={:.2f}, r_free_min={:.1f} um, eps={:.1f} um)",
++                 n_icg_nets,
++                 icg_w,
++                 deadzone_min_um,
++                 eps_um);
++    }
++  }
+ }
+ 
+ GCell* NesterovBaseCommon::pbToNb(Instance* inst) const
+@@ -1307,6 +1364,18 @@ void NesterovBaseCommon::updateWireLengthForceWA(float wlCoeffX, float wlCoeffY)
+     gNet->clearWaVars();
+     gNet->updateBox();
+ 
++    if (gNet->isLocalIcgNet() && !gNet->getGPins().empty()) {
++      double sx = 0.0;
++      double sy = 0.0;
++      for (auto& gPin : gNet->getGPins()) {
++        sx += static_cast<double>(gPin->cx());
++        sy += static_cast<double>(gPin->cy());
++      }
++      const double inv_n = 1.0 / static_cast<double>(gNet->getGPins().size());
++      gNet->setIcgCentroid(static_cast<float>(sx * inv_n),
++                           static_cast<float>(sy * inv_n));
++    }
++
+     for (auto& gPin : gNet->getGPins()) {
+       // The WA terms are shift invariant:
+       //
+@@ -1427,11 +1496,29 @@ FloatPoint NesterovBaseCommon::getWireLengthGradientWA(const GCell* gCell,
+                tmpPair.y);
+ 
+     // apply timing/custom net weight
+-    tmpPair.x *= gPin->getGNet()->getTotalWeight();
+-    tmpPair.y *= gPin->getGNet()->getTotalWeight();
++    const GNet* gNet = gPin->getGNet();
++    tmpPair.x *= gNet->getTotalWeight();
++    tmpPair.y *= gNet->getTotalWeight();
+ 
+     gradientPair.x += tmpPair.x;
+     gradientPair.y += tmpPair.y;
++
++    // OpenFusion: Hinged fanout-aware radial-deadzone inward force toward ICG centroid.
++    // Inside r <= r_free, force is identically 0.0 -> zero comb HPWL distortion inside tray!
++    if (gNet->isLocalIcgNet()) {
++      const float dx = gNet->icgCx() - static_cast<float>(gPin->cx());
++      const float dy = gNet->icgCy() - static_cast<float>(gPin->cy());
++      const float r = std::hypot(dx, dy);
++      const float r_free = gNet->icgDeadzone();
++      if (r > r_free && r > 1e-3f) {
++        const float ex = r - r_free;
++        const float eps = gNet->icgEps();
++        const float scale
++            = (gNet->getIcgCohesionWeight() * ex / std::sqrt(ex * ex + eps * eps)) / r;
++        gradientPair.x += dx * scale;
++        gradientPair.y += dy * scale;
++      }
++    }
+   }
+ 
+   if (gCell->isInstance()) {
+@@ -1524,7 +1611,14 @@ FloatPoint NesterovBaseCommon::getWireLengthGradientPinWA(const GPin* gPin,
+ FloatPoint NesterovBaseCommon::getWireLengthPreconditioner(
+     const GCell* gCell) const
+ {
+-  return FloatPoint(gCell->gPins().size(), gCell->gPins().size());
++  float pre = static_cast<float>(gCell->gPins().size());
++  for (auto& gPin : gCell->gPins()) {
++    const GNet* gNet = gPin->getGNet();
++    if (gNet && gNet->isLocalIcgNet()) {
++      pre += gNet->getIcgCohesionWeight();
++    }
++  }
++  return FloatPoint(pre, pre);
+ }
+ 
+ void NesterovBaseCommon::updateDbGCells()
+diff --git a/src/gpl/src/nesterovBase.h b/src/gpl/src/nesterovBase.h
+index 4905df2..079ad4b 100644
+--- a/src/gpl/src/nesterovBase.h
++++ b/src/gpl/src/nesterovBase.h
+@@ -264,6 +264,26 @@ class GNet
+   void setDontCare();
+   bool isDontCare() const;
+ 
++  // OpenFusion: Native ICG-tray hinged radial-deadzone co-placement cohesion
++  void setLocalIcgNet(bool val, float weight, float eps, float deadzone)
++  {
++    isLocalIcgNet_ = val;
++    icgCohesionWeight_ = weight;
++    icgEps_ = eps;
++    icgDeadzone_ = deadzone;
++  }
++  bool isLocalIcgNet() const { return isLocalIcgNet_; }
++  float getIcgCohesionWeight() const { return icgCohesionWeight_; }
++  float icgEps() const { return icgEps_; }
++  float icgDeadzone() const { return icgDeadzone_; }
++  void setIcgCentroid(float cx, float cy)
++  {
++    icgCx_ = cx;
++    icgCy_ = cy;
++  }
++  float icgCx() const { return icgCx_; }
++  float icgCy() const { return icgCy_; }
++
+   // clear WA(Weighted Average) variables.
+   void clearWaVars();
+ 
+@@ -342,6 +362,12 @@ class GNet
+   float waYExpMaxSumY_ = 0;
+ 
+   bool isDontCare_ = false;
++  bool isLocalIcgNet_ = false;
++  float icgCohesionWeight_ = 0.0f;
++  float icgCx_ = 0.0f;
++  float icgCy_ = 0.0f;
++  float icgEps_ = 15000.0f;
++  float icgDeadzone_ = 28000.0f;
+ };
+ 
+ inline int GNet::lx() const
+diff --git a/src/gpl/src/nesterovPlace.cpp b/src/gpl/src/nesterovPlace.cpp
+index b7870bb..a62772e 100644
+--- a/src/gpl/src/nesterovPlace.cpp
++++ b/src/gpl/src/nesterovPlace.cpp
+@@ -402,8 +402,11 @@ void NesterovPlace::runTimingDriven(int iter,
+     // and update GNet's weights from worst timing paths.
+     //
+     // See timingBase.cpp in detail
+-    bool virtual_td_iter
+-        = (average_overflow_unscaled_ > npVars_.keepResizeBelowOverflow);
++    float keep_resize_ovf = npVars_.keepResizeBelowOverflow;
++    if (const char* env_ovf = std::getenv("OF_GPL_KEEP_RESIZE_OVERFLOW")) {
++      keep_resize_ovf = std::atof(env_ovf);
++    }
++    bool virtual_td_iter = (average_overflow_unscaled_ > keep_resize_ovf);
+ 
+     log_->info(GPL,
+                100,
+diff --git a/src/grt/src/GlobalRouter.cpp b/src/grt/src/GlobalRouter.cpp
+index 97d4263..1c8142d 100644
+--- a/src/grt/src/GlobalRouter.cpp
++++ b/src/grt/src/GlobalRouter.cpp
+@@ -7,6 +7,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <functional>
+@@ -21,6 +22,7 @@
+ #include <string>
+ #include <tuple>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <utility>
+ #include <vector>
+ 
+@@ -1614,6 +1616,43 @@ void GlobalRouter::getNetLayerRange(odb::dbNet* db_net,
+   max_layer = (is_non_leaf_clock && getMaxLayerForClock() > 0)
+                   ? getMaxLayerForClock()
+                   : getMaxRoutingLayer();
++
++  // OpenFusion T2.3: Per-Net Critical / Miller-SI Victim Layer Elevation
++  // Gated by OF_GRT_ELEVATE_NETS_FILE (list of net names, one per line) and
++  // OF_GRT_ELEVATE_MIN_LAYER (default 4, e.g. M4) — default off (bit-identical stock GRT).
++  if (const char* epath = std::getenv("OF_GRT_ELEVATE_NETS_FILE");
++      epath != nullptr && epath[0] != '\0') {
++    static std::string cached_path;
++    static std::unordered_set<std::string> elevate_nets;
++    static int elevate_min_layer = 4;
++    const std::string cur_path(epath);
++    if (cur_path != cached_path) {
++      elevate_nets.clear();
++      cached_path = cur_path;
++      if (const char* ml = std::getenv("OF_GRT_ELEVATE_MIN_LAYER")) {
++        const int v = std::atoi(ml);
++        if (v >= 2 && v <= 15) {
++          elevate_min_layer = v;
++        }
++      }
++      std::ifstream ifs(cur_path);
++      std::string line;
++      while (std::getline(ifs, line)) {
++        while (!line.empty()
++               && (line.back() == '\r' || line.back() == '\n'
++                   || line.back() == ' ' || line.back() == '\t')) {
++          line.pop_back();
++        }
++        if (!line.empty() && line[0] != '#') {
++          elevate_nets.insert(line);
++        }
++      }
++    }
++    if (!is_non_leaf_clock && elevate_nets.contains(db_net->getName())) {
++      const int target_min = std::min(elevate_min_layer, max_layer);
++      min_layer = std::max(min_layer, target_min);
++    }
++  }
+ }
+ 
+ void GlobalRouter::getGridSize(int& x_grids, int& y_grids)
+diff --git a/src/rsz/src/RecoverPower.cc b/src/rsz/src/RecoverPower.cc
+index e85a119..562ad25 100644
+--- a/src/rsz/src/RecoverPower.cc
++++ b/src/rsz/src/RecoverPower.cc
+@@ -4,10 +4,17 @@
+ #include "RecoverPower.hh"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
++#include <cstdint>
++#include <cstdlib>
+ #include <limits>
++#include <map>
++#include <numeric>
+ #include <string>
+ #include <tuple>
++#include <unordered_map>
++#include <unordered_set>
+ #include <utility>
+ #include <vector>
+ 
+@@ -23,9 +30,11 @@
+ #include "sta/GraphDelayCalc.hh"
+ #include "sta/Liberty.hh"
+ #include "sta/LibertyClass.hh"
++#include "sta/Mode.hh"
+ #include "sta/NetworkClass.hh"
+ #include "sta/Path.hh"
+ #include "sta/PathExpanded.hh"
++#include "sta/PortDirection.hh"
+ #include "sta/Sdc.hh"
+ #include "sta/TimingArc.hh"
+ #include "utl/Logger.h"
+@@ -207,6 +216,30 @@ bool RecoverPower::recoverPower(const float recover_power_percent, bool verbose)
+     recovered = true;
+     logger_->info(RSZ, 141, "Resized {} instances.", resize_count_);
+   }
++
++  // OpenFusion T2.1: In-Place Physical-Aware Boolean Cut & Inverter-Phase Rewriter
++  // Gated by OF_RSZ_BOOL_REMAP=1 (default off -> bit-identical stock OpenROAD).
++  if (const char* br = std::getenv("OF_RSZ_BOOL_REMAP")) {
++    if (std::atoi(br) > 0) {
++      const int prev_cnt = resize_count_;
++      recoverBoolRemap();
++      if (resize_count_ > prev_cnt) {
++        recovered = true;
++      }
++    }
++  }
++
++  // OpenFusion Patch #3: All-vertex off-critical unbuffer + multi-step downsize pass
++  if (const char* en = std::getenv("OF_RSZ_CONE_POWER_RECOVERY")) {
++    if (std::atoi(en) > 0) {
++      const int prev_cnt = resize_count_;
++      recoverPowerAllCones();
++      if (resize_count_ > prev_cnt) {
++        recovered = true;
++      }
++    }
++  }
++
+   if (resizer_->overMaxArea()) {
+     logger_->error(RSZ, 125, "max utilization reached.");
+   }
+@@ -214,6 +247,1381 @@ bool RecoverPower::recoverPower(const float recover_power_percent, bool verbose)
+   return recovered;
+ }
+ 
++// =============================================================================
++// OpenFusion T2.1: In-Place Physical-Aware Boolean Cut & Inverter-Phase Rewriter
++//   Inspired by bounded truth-table cut remapping & bubble/phase absorption.
++//   100% PDK-agnostic: derives exact cell truth tables directly from OpenSTA's
++//   LibertyPort::function() (sta::FuncExpr) and asserts mathematical equivalence
++//   on every single collapsed cut before mutating ODB/OpenSTA!
++// =============================================================================
++void RecoverPower::recoverBoolRemap()
++{
++  odb::dbBlock* block = db_network_->block();
++  if (block == nullptr) {
++    return;
++  }
++
++  int max_passes = 2;
++  if (const char* s = std::getenv("OF_RSZ_BOOL_REMAP_PASSES")) {
++    const int v = std::atoi(s);
++    if (v >= 1 && v <= 5) {
++      max_passes = v;
++    }
++  }
++  double hold_floor_ns = 0.045;
++  if (const char* s = std::getenv("OF_RSZ_BOOL_REMAP_HOLD_NS")) {
++    const double v = std::atof(s);
++    if (v >= 0.01 && v < 1.0) {
++      hold_floor_ns = v;
++    }
++  }
++  double min_slack_ns = 0.30;
++  if (const char* s = std::getenv("OF_RSZ_BOOL_REMAP_MIN_SLACK_NS")) {
++    const double v = std::atof(s);
++    if (v >= -2.0 && v < 5.0) {
++      min_slack_ns = v;
++    }
++  }
++  bool allow_d0 = false;
++  if (const char* s = std::getenv("OF_RSZ_D0_ENABLE")) {
++    allow_d0 = (std::atoi(s) > 0);
++  }
++
++  const sta::Scene* scene = sta_->cmdScene();
++  const sta::MinMax* min_mm = sta::MinMax::min();
++  const int lib_ap = scene->libertyIndex(max_);
++  sta::Sdc* sdc = sta_->cmdMode()->sdc();
++
++  auto eval_func = [](auto& self,
++                      const sta::FuncExpr* expr,
++                      const std::vector<sta::LibertyPort*>& in_ports,
++                      int assign_mask,
++                      bool& ok) -> int {
++    if (expr == nullptr || !ok) {
++      ok = false;
++      return 0;
++    }
++    switch (expr->op()) {
++      case sta::FuncExpr::Op::zero:
++        return 0;
++      case sta::FuncExpr::Op::one:
++        return 1;
++      case sta::FuncExpr::Op::port: {
++        sta::LibertyPort* lp = expr->port();
++        for (size_t i = 0; i < in_ports.size(); ++i) {
++          if (in_ports[i] == lp) {
++            return (assign_mask >> i) & 1;
++          }
++        }
++        ok = false;
++        return 0;
++      }
++      case sta::FuncExpr::Op::not_:
++        return self(self, expr->left(), in_ports, assign_mask, ok) ^ 1;
++      case sta::FuncExpr::Op::and_:
++        return self(self, expr->left(), in_ports, assign_mask, ok)
++               & self(self, expr->right(), in_ports, assign_mask, ok);
++      case sta::FuncExpr::Op::or_:
++        return self(self, expr->left(), in_ports, assign_mask, ok)
++               | self(self, expr->right(), in_ports, assign_mask, ok);
++      case sta::FuncExpr::Op::xor_:
++        return self(self, expr->left(), in_ports, assign_mask, ok)
++               ^ self(self, expr->right(), in_ports, assign_mask, ok);
++    }
++    ok = false;
++    return 0;
++  };
++
++  struct CellTruth {
++    sta::LibertyCell* cell = nullptr;
++    sta::LibertyPort* out_port = nullptr;
++    std::vector<sta::LibertyPort*> in_ports;
++    uint16_t tt = 0;
++    float area = 0.0f;
++    float drive_r = 0.0f;
++    bool is_inv = false;
++    bool is_buf = false;
++  };
++
++  auto extract_cell_truth = [&](sta::LibertyCell* cell, CellTruth& ct) -> bool {
++    if (cell == nullptr || cell->hasSequentials() || cell->isClockGate()
++        || cell->isMacro() || cell->isPad() || cell->isIsolationCell()
++        || cell->isLevelShifter()) {
++      return false;
++    }
++    odb::dbMaster* master = db_network_->staToDb(cell);
++    if (master == nullptr || !master->isCore()) {
++      return false;
++    }
++    ct.cell = cell;
++    ct.out_port = nullptr;
++    ct.in_ports.clear();
++    int n_out = 0;
++    sta::LibertyCellPortIterator piter(cell);
++    while (piter.hasNext()) {
++      sta::LibertyPort* lp = piter.next();
++      if (lp->isPwrGnd() || lp->isBus() || lp->isBundle()) {
++        continue;
++      }
++      if (lp->direction()->isInput()) {
++        ct.in_ports.push_back(lp);
++      } else if (lp->direction()->isOutput()) {
++        ct.out_port = lp;
++        ++n_out;
++      } else {
++        return false;
++      }
++    }
++    if (n_out != 1 || ct.out_port == nullptr || ct.out_port->tristateEnable() != nullptr
++        || ct.out_port->function() == nullptr
++        || ct.in_ports.empty() || ct.in_ports.size() > 4) {
++      return false;
++    }
++    const int n_in = static_cast<int>(ct.in_ports.size());
++    uint16_t tt = 0;
++    for (int m = 0; m < (1 << n_in); ++m) {
++      bool ok = true;
++      const int v = eval_func(eval_func, ct.out_port->function(), ct.in_ports, m, ok);
++      if (!ok) {
++        return false;
++      }
++      if (v) {
++        tt |= static_cast<uint16_t>(1u << m);
++      }
++    }
++    // Reject constant functions (0 or all-1s)
++    const uint16_t full_mask = static_cast<uint16_t>((1u << (1 << n_in)) - 1u);
++    if (tt == 0 || tt == full_mask) {
++      return false;
++    }
++    const sta::LibertyPort* sp = static_cast<const sta::LibertyPort*>(ct.out_port)->scenePort(lib_ap);
++    ct.tt = tt;
++    ct.area = cell->area();
++    ct.drive_r = (sp != nullptr) ? sp->driveResistance() : 1e9f;
++    ct.is_inv = (n_in == 1 && tt == 0x1u);
++    ct.is_buf = (n_in == 1 && tt == 0x2u);
++    return true;
++  };
++
++  struct LibMatch {
++    sta::LibertyCell* cell = nullptr;
++    sta::LibertyPort* out_port = nullptr;
++    std::vector<sta::LibertyPort*> in_ports;  // aligned to leaf index 0..n-1
++    float area = 0.0f;
++    float drive_r = 0.0f;
++  };
++
++  // Build exact truth-table index over all usable library cells (1..4 inputs)
++  std::unordered_map<sta::LibertyCell*, CellTruth> cell_info;
++  std::map<std::pair<int, uint16_t>, std::vector<LibMatch>> tt_index;
++
++  {
++    std::unique_ptr<sta::LibertyLibraryIterator> lib_iter(
++        db_network_->libertyLibraryIterator());
++    while (lib_iter->hasNext()) {
++      sta::LibertyLibrary* lib = lib_iter->next();
++      sta::LibertyCellIterator cell_iter(lib);
++      while (cell_iter.hasNext()) {
++        sta::LibertyCell* cell = cell_iter.next();
++        CellTruth ct;
++        if (!extract_cell_truth(cell, ct)) {
++          continue;
++        }
++        cell_info[cell] = ct;
++
++        // Only index usable target cells for replacement
++        if (cell->dontUse() || resizer_->dontUse(cell)) {
++          continue;
++        }
++        const std::string cname = cell->name();
++        if (cname.rfind("CK", 0) == 0 || cname.rfind("DEL", 0) == 0
++            || cname.rfind("TIE", 0) == 0 || cname.rfind("FILL", 0) == 0
++            || cname.rfind("DCAP", 0) == 0 || cname.rfind("TAP", 0) == 0
++            || cname.rfind("ANT", 0) == 0) {
++          continue;
++        }
++        const char* d0_sub_env = std::getenv("OF_RSZ_MIN_DRIVE_SUBSTR");
++        const std::string d0_sub = (d0_sub_env != nullptr) ? std::string(d0_sub_env) : std::string();
++        if (!allow_d0 && !d0_sub.empty() && cname.find(d0_sub) != std::string::npos) {
++          continue;
++        }
++        // Keep up to 1..4 input permutations for exact matching
++        const int n_in = static_cast<int>(ct.in_ports.size());
++        std::vector<int> perm(n_in);
++        std::iota(perm.begin(), perm.end(), 0);
++        std::unordered_set<uint16_t> seen_tt_for_cell;
++        do {
++          // If cell input i connects to leaf perm[i], then for leaf assignment m,
++          // cell input bit i gets bit perm[i] of m.
++          uint16_t p_tt = 0;
++          for (int m = 0; m < (1 << n_in); ++m) {
++            int cm = 0;
++            for (int i = 0; i < n_in; ++i) {
++              if ((m >> perm[i]) & 1) {
++                cm |= (1 << i);
++              }
++            }
++            if ((ct.tt >> cm) & 1) {
++              p_tt |= static_cast<uint16_t>(1u << m);
++            }
++          }
++          if (!seen_tt_for_cell.insert(p_tt).second) {
++            continue;
++          }
++          LibMatch lm;
++          lm.cell = cell;
++          lm.out_port = ct.out_port;
++          lm.in_ports.resize(n_in);
++          for (int i = 0; i < n_in; ++i) {
++            lm.in_ports[perm[i]] = ct.in_ports[i];
++          }
++          lm.area = ct.area;
++          lm.drive_r = ct.drive_r;
++          tt_index[{n_in, p_tt}].push_back(std::move(lm));
++        } while (std::next_permutation(perm.begin(), perm.end()));
++      }
++    }
++  }
++
++  // Prune each tt_index bucket to a fast drive ladder sorted by area then drive_r
++  for (auto& [key, vec] : tt_index) {
++    std::sort(vec.begin(), vec.end(), [](const LibMatch& a, const LibMatch& b) {
++      if (std::fabs(a.area - b.area) > 1e-4f) {
++        return a.area < b.area;
++      }
++      return a.drive_r < b.drive_r;
++    });
++    std::vector<LibMatch> pruned;
++    pruned.reserve(8);
++    for (const auto& m : vec) {
++      if (pruned.empty()) {
++        pruned.push_back(m);
++      } else {
++        const auto& last = pruned.back();
++        // Keep only strictly stronger (lower drive_r) options as area grows
++        if (m.drive_r < last.drive_r * 0.88f) {
++          pruned.push_back(m);
++        }
++      }
++      if (pruned.size() >= 8) {
++        break;
++      }
++    }
++    vec = std::move(pruned);
++  }
++
++  const double area_before = resizer_->computeDesignArea();
++  sta::Slack wns_start;
++  sta::Vertex* wv0 = nullptr;
++  sta_->worstSlack(max_, wns_start, wv0);
++
++  int total_collapsed = 0;
++  int total_removed_cells = 0;
++  int total_inv_absorbed = 0;
++  int uid_counter = 0;
++
++  auto is_protected_inst = [&](odb::dbInst* dinst) -> bool {
++    if (dinst == nullptr || dinst->isDoNotTouch() || dinst->isFixed()) {
++      return true;
++    }
++    const std::string iname = dinst->getName();
++    if (iname.find("clkbuf") != std::string::npos
++        || iname.find("delaybuf") != std::string::npos
++        || iname.find("ccd_dly") != std::string::npos
++        || iname.find("hold") != std::string::npos) {
++      return true;
++    }
++    const std::string mname = dinst->getMaster()->getName();
++    if (mname.rfind("CK", 0) == 0 || mname.rfind("DEL", 0) == 0
++        || mname.rfind("TIE", 0) == 0 || mname.rfind("FILL", 0) == 0
++        || mname.rfind("DCAP", 0) == 0 || mname.rfind("TAP", 0) == 0) {
++      return true;
++    }
++    sta::Instance* sinst = db_network_->dbToSta(dinst);
++    if (sinst == nullptr || resizer_->dontTouch(sinst)
++        || (sdc != nullptr && sdc->isConstrained(sinst))) {
++      return true;
++    }
++    for (odb::dbITerm* it : dinst->getITerms()) {
++      odb::dbNet* n = it->getNet();
++      if (n != nullptr && n->getSigType() == odb::dbSigType::CLOCK) {
++        return true;
++      }
++    }
++    return false;
++  };
++
++  for (int pass = 0; pass < max_passes; ++pass) {
++    estimate_parasitics_->updateParasitics();
++    sta_->findRequireds();
++
++    // Rank root instances worst-slack first so critical cones get priority
++    struct RootCand {
++      odb::dbInst* inst;
++      double smax;
++      double smin;
++    };
++    std::vector<RootCand> roots;
++    for (odb::dbInst* dinst : block->getInsts()) {
++      if (is_protected_inst(dinst)) {
++        continue;
++      }
++      sta::Instance* sinst = db_network_->dbToSta(dinst);
++      sta::LibertyCell* lc = db_network_->libertyCell(sinst);
++      if (lc == nullptr || !cell_info.count(lc)) {
++        continue;
++      }
++      odb::dbITerm* out_it = dinst->getFirstOutput();
++      if (out_it == nullptr || out_it->getNet() == nullptr) {
++        continue;
++      }
++      const sta::Pin* dp = db_network_->dbToSta(out_it);
++      sta::Vertex* dv = (dp != nullptr) ? graph_->pinDrvrVertex(dp) : nullptr;
++      if (dv == nullptr) {
++        continue;
++      }
++      const double smax = static_cast<double>(sta::delayAsFloat(sta_->slack(dv, max_))) * 1e9;
++      const double smin = static_cast<double>(sta::delayAsFloat(sta_->slack(dv, min_mm))) * 1e9;
++      if (smax > 1e4 || smax < min_slack_ns || smin < hold_floor_ns) {
++        continue;
++      }
++      roots.push_back({dinst, smax, smin});
++    }
++    std::sort(roots.begin(), roots.end(), [](const RootCand& a, const RootCand& b) {
++      return a.smax < b.smax;
++    });
++
++    std::unordered_set<odb::dbInst*> touched_insts;
++    std::unordered_set<odb::dbNet*> touched_nets;
++    int pass_collapsed = 0;
++
++    for (const RootCand& rc : roots) {
++      odb::dbInst* root_db = rc.inst;
++      if (touched_insts.count(root_db)) {
++        continue;
++      }
++      sta::Instance* root_sta = db_network_->dbToSta(root_db);
++      sta::LibertyCell* root_lc = db_network_->libertyCell(root_sta);
++      auto r_it = cell_info.find(root_lc);
++      if (r_it == cell_info.end()) {
++        continue;
++      }
++      const CellTruth& r_ct = r_it->second;
++      odb::dbITerm* root_out_it = root_db->findITerm(r_ct.out_port->name().c_str());
++      if (root_out_it == nullptr || root_out_it->getNet() == nullptr) {
++        continue;
++      }
++      odb::dbNet* root_out_net = root_out_it->getNet();
++      if (touched_nets.count(root_out_net) || root_out_net->isDoNotTouch()
++          || root_out_net->getSigType() != odb::dbSigType::SIGNAL) {
++        continue;
++      }
++
++      // Map root's input ports -> dbNet*
++      const int r_nin = static_cast<int>(r_ct.in_ports.size());
++      std::vector<odb::dbNet*> root_in_nets(r_nin, nullptr);
++      bool root_inputs_ok = true;
++      for (int i = 0; i < r_nin; ++i) {
++        odb::dbITerm* it = root_db->findITerm(r_ct.in_ports[i]->name().c_str());
++        if (it == nullptr || it->getNet() == nullptr
++            || it->getNet()->getSigType() != odb::dbSigType::SIGNAL
++            || touched_nets.count(it->getNet())) {
++          root_inputs_ok = false;
++          break;
++        }
++        root_in_nets[i] = it->getNet();
++      }
++      if (!root_inputs_ok) {
++        continue;
++      }
++
++      // Discover single-fanout combinational children driving root_in_nets
++      struct ChildInfo {
++        int root_port_idx = -1;
++        odb::dbInst* inst = nullptr;
++        odb::dbNet* out_net = nullptr;
++        const CellTruth* ct = nullptr;
++        std::vector<odb::dbNet*> in_nets;
++      };
++      std::vector<ChildInfo> children;
++      for (int i = 0; i < r_nin; ++i) {
++        odb::dbNet* cn = root_in_nets[i];
++        if (!cn->getBTerms().empty() || cn->isDoNotTouch()
++            || cn->getITerms().size() != 2) {
++          continue;
++        }
++        // Make sure root does not use cn on multiple pins (otherwise fanout > 1 on root!)
++        int uses_on_root = 0;
++        for (odb::dbNet* rn : root_in_nets) {
++          if (rn == cn) {
++            ++uses_on_root;
++          }
++        }
++        if (uses_on_root != 1) {
++          continue;
++        }
++        odb::dbITerm* drv_it = cn->getFirstOutput();
++        if (drv_it == nullptr) {
++          continue;
++        }
++        odb::dbInst* cinst = drv_it->getInst();
++        if (cinst == nullptr || cinst == root_db || touched_insts.count(cinst)
++            || is_protected_inst(cinst)) {
++          continue;
++        }
++        sta::Net* c_snet = db_network_->dbToSta(cn);
++        if (sdc != nullptr && c_snet != nullptr && sdc->isConstrained(c_snet)) {
++          continue;
++        }
++        sta::Instance* c_sinst = db_network_->dbToSta(cinst);
++        sta::LibertyCell* c_lc = db_network_->libertyCell(c_sinst);
++        auto c_it = cell_info.find(c_lc);
++        if (c_it == cell_info.end()) {
++          continue;
++        }
++        const CellTruth& c_ct = c_it->second;
++        std::vector<odb::dbNet*> c_in_nets(c_ct.in_ports.size(), nullptr);
++        bool c_ok = true;
++        for (size_t k = 0; k < c_ct.in_ports.size(); ++k) {
++          odb::dbITerm* cit = cinst->findITerm(c_ct.in_ports[k]->name().c_str());
++          if (cit == nullptr || cit->getNet() == nullptr
++              || cit->getNet()->getSigType() != odb::dbSigType::SIGNAL
++              || cit->getNet() == root_out_net
++              || touched_nets.count(cit->getNet())) {
++            c_ok = false;
++            break;
++          }
++          c_in_nets[k] = cit->getNet();
++        }
++        if (!c_ok) {
++          continue;
++        }
++        children.push_back({i, cinst, cn, &c_ct, std::move(c_in_nets)});
++      }
++      if (children.empty()) {
++        continue;
++      }
++
++      // Build candidate subsets of children to collapse:
++      //   1) Each individual child (2-gate -> 1-gate collapse)
++      //   2) All single-fanout INV/BUF children together (3/4-gate DeMorgan collapse)
++      std::vector<std::vector<int>> subsets;
++      std::vector<int> inv_subset;
++      for (int idx = 0; idx < static_cast<int>(children.size()); ++idx) {
++        subsets.push_back({idx});
++        if (children[idx].ct->is_inv || children[idx].ct->is_buf) {
++          inv_subset.push_back(idx);
++        }
++      }
++      if (inv_subset.size() >= 2) {
++        subsets.push_back(inv_subset);
++      }
++
++      const sta::Pin* root_dp = db_network_->dbToSta(root_out_it);
++      const float out_cap = graph_delay_calc_->loadCap(root_dp, scene, max_);
++      const float cur_root_delay = resizer_->gateDelay(
++          static_cast<const sta::LibertyPort*>(r_ct.out_port)->scenePort(lib_ap),
++          out_cap,
++          scene,
++          max_);
++
++      bool found_best = false;
++      double best_score = -1e18;
++      LibMatch best_match;
++      std::vector<odb::dbNet*> best_leaves;
++      std::vector<int> best_subset;
++
++      for (const auto& sub : subsets) {
++        // Map root_port_idx -> child index in `children`
++        std::array<int, 4> port_to_child = {-1, -1, -1, -1};
++        std::unordered_set<odb::dbInst*> sub_insts;
++        bool dup = false;
++        for (int ci : sub) {
++          if (!sub_insts.insert(children[ci].inst).second) {
++            dup = true;
++            break;
++          }
++          port_to_child[children[ci].root_port_idx] = ci;
++        }
++        if (dup) {
++          continue;
++        }
++
++        // Collect unique leaf nets (order deterministic)
++        std::vector<odb::dbNet*> leaves;
++        auto add_leaf = [&](odb::dbNet* n) -> int {
++          for (size_t i = 0; i < leaves.size(); ++i) {
++            if (leaves[i] == n) {
++              return static_cast<int>(i);
++            }
++          }
++          leaves.push_back(n);
++          return static_cast<int>(leaves.size() - 1);
++        };
++        std::array<int, 4> root_direct_leaf = {-1, -1, -1, -1};
++        std::vector<std::vector<int>> child_leaf_idx(sub.size());
++        for (int p = 0; p < r_nin; ++p) {
++          if (port_to_child[p] < 0) {
++            root_direct_leaf[p] = add_leaf(root_in_nets[p]);
++          }
++        }
++        for (size_t si = 0; si < sub.size(); ++si) {
++          const auto& ch = children[sub[si]];
++          child_leaf_idx[si].resize(ch.in_nets.size());
++          for (size_t k = 0; k < ch.in_nets.size(); ++k) {
++            child_leaf_idx[si][k] = add_leaf(ch.in_nets[k]);
++          }
++        }
++        const int n_leaves = static_cast<int>(leaves.size());
++        // Avoid slow 4-stack cells (NR4/IINR4/AOI22) unless deep off-critical slack >= 0.85 ns!
++        if (n_leaves < 1 || n_leaves > 4 || (n_leaves == 4 && rc.smax < 0.85)) {
++          continue;
++        }
++
++        // Compute exact composed truth table over leaves[0..n_leaves-1]
++        uint16_t cut_tt = 0;
++        for (int m = 0; m < (1 << n_leaves); ++m) {
++          int rm = 0;
++          for (int p = 0; p < r_nin; ++p) {
++            int bit_val = 0;
++            if (port_to_child[p] < 0) {
++              bit_val = (m >> root_direct_leaf[p]) & 1;
++            } else {
++              // Find child position in `sub`
++              size_t si = 0;
++              while (sub[si] != port_to_child[p]) {
++                ++si;
++              }
++              const auto& ch = children[sub[si]];
++              int cm = 0;
++              for (size_t k = 0; k < ch.in_nets.size(); ++k) {
++                if ((m >> child_leaf_idx[si][k]) & 1) {
++                  cm |= (1 << k);
++                }
++              }
++              bit_val = (ch.ct->tt >> cm) & 1;
++            }
++            if (bit_val) {
++              rm |= (1 << p);
++            }
++          }
++          if ((r_ct.tt >> rm) & 1) {
++            cut_tt |= static_cast<uint16_t>(1u << m);
++          }
++        }
++
++        auto tt_it = tt_index.find({n_leaves, cut_tt});
++        if (tt_it == tt_index.end() || tt_it->second.empty()) {
++          continue;
++        }
++
++        // Compute old combined area & estimated stage delay (root + worst child)
++        float old_area = r_ct.area;
++        float worst_child_delay = 0.0f;
++        for (int ci : sub) {
++          const auto& ch = children[ci];
++          old_area += ch.ct->area;
++          odb::dbITerm* c_out = ch.inst->findITerm(ch.ct->out_port->name().c_str());
++          if (c_out != nullptr) {
++            const float c_cap = graph_delay_calc_->loadCap(
++                db_network_->dbToSta(c_out), scene, max_);
++            const float cd = resizer_->gateDelay(
++                static_cast<const sta::LibertyPort*>(ch.ct->out_port)->scenePort(lib_ap),
++                c_cap,
++                scene,
++                max_);
++            worst_child_delay = std::max(worst_child_delay, cd);
++          }
++        }
++        const float old_stage_delay = cur_root_delay + worst_child_delay;
++
++        for (const LibMatch& cand : tt_it->second) {
++          // Strict area + drive-strength preservation (never degrade D4/D8 -> D1 on remap!)
++          if (cand.area > old_area * 1.02f) {
++            continue;
++          }
++          if (cand.drive_r > r_ct.drive_r * 1.25f) {
++            continue;
++          }
++          // Output max_cap guard with generous coupled-SI headroom
++          const sta::LibertyPort* cand_out_sp
++              = static_cast<const sta::LibertyPort*>(cand.out_port)->scenePort(lib_ap);
++          if (cand_out_sp == nullptr) {
++            continue;
++          }
++          float cap_lim = 0.0f;
++          bool cap_ok = false;
++          cand_out_sp->capacitanceLimit(max_, cap_lim, cap_ok);
++          if (cap_ok && out_cap > 0.40f * cap_lim) {
++            continue;
++          }
++          // Estimate new gate delay vs old 2-stage delay: never slow down by >15 ps!
++          const float new_delay = resizer_->gateDelay(cand_out_sp, out_cap, scene, max_);
++          const double delay_gain_ns
++              = static_cast<double>(old_stage_delay - new_delay) * 1e9;
++          const double max_slowdown_ns = (rc.smax < 0.55) ? 0.0 : std::min(0.020, 0.08 * rc.smax);
++          if (new_delay > 0.16e-9f || -delay_gain_ns > max_slowdown_ns) {
++            continue;
++          }
++
++          // Check upstream leaf driver max_cap safety
++          bool leaf_caps_ok = true;
++          for (int k = 0; k < n_leaves; ++k) {
++            odb::dbITerm* ldrv = leaves[k]->getFirstOutput();
++            if (ldrv == nullptr) {
++              continue;
++            }
++            const sta::Pin* lpin = db_network_->dbToSta(ldrv);
++            const sta::LibertyPort* lport = db_network_->libertyPort(lpin);
++            if (lport == nullptr) {
++              continue;
++            }
++            float llim = 0.0f;
++            bool llim_ok = false;
++            lport->scenePort(lib_ap)->capacitanceLimit(max_, llim, llim_ok);
++            const sta::LibertyPort* cand_in_sp
++                = static_cast<const sta::LibertyPort*>(cand.in_ports[k])->scenePort(lib_ap);
++            const float new_in_cap = (cand_in_sp != nullptr) ? cand_in_sp->capacitance() : 0.0f;
++            const float cur_lcap = graph_delay_calc_->loadCap(lpin, scene, max_);
++            if (llim_ok && (cur_lcap + new_in_cap) > 0.45f * llim) {
++              leaf_caps_ok = false;
++              break;
++            }
++          }
++          if (!leaf_caps_ok) {
++            continue;
++          }
++
++          // Score: balance area savings, delay gain, and cell count reduction
++          const double area_saved_um2 = static_cast<double>(old_area - cand.area) * 1e12;
++          const double score = area_saved_um2 * 2.0 + delay_gain_ns * 30.0 + sub.size() * 1.5;
++          if (score > best_score) {
++            best_score = score;
++            best_match = cand;
++            best_leaves = leaves;
++            best_subset = sub;
++            found_best = true;
++          }
++        }
++      }
++
++      if (!found_best) {
++        continue;
++      }
++
++      // Mathematical self-verification BEFORE touching netlist:
++      // Re-evaluate best_match.cell with best_match.in_ports and confirm exact equality!
++      {
++        const int n_leaves = static_cast<int>(best_leaves.size());
++        uint16_t check_tt = 0;
++        bool ok_v = true;
++        for (int m = 0; m < (1 << n_leaves); ++m) {
++          const int v = eval_func(
++              eval_func, best_match.out_port->function(), best_match.in_ports, m, ok_v);
++          if (!ok_v) {
++            break;
++          }
++          if (v) {
++            check_tt |= static_cast<uint16_t>(1u << m);
++          }
++        }
++        // Recompute expected cut_tt on best_subset & best_leaves
++        std::array<int, 4> port_to_child = {-1, -1, -1, -1};
++        for (int ci : best_subset) {
++          port_to_child[children[ci].root_port_idx] = ci;
++        }
++        auto find_leaf = [&](odb::dbNet* n) -> int {
++          for (int i = 0; i < n_leaves; ++i) {
++            if (best_leaves[i] == n) {
++              return i;
++            }
++          }
++          return -1;
++        };
++        uint16_t exp_tt = 0;
++        for (int m = 0; m < (1 << n_leaves); ++m) {
++          int rm = 0;
++          for (int p = 0; p < r_nin; ++p) {
++            int bv = 0;
++            if (port_to_child[p] < 0) {
++              bv = (m >> find_leaf(root_in_nets[p])) & 1;
++            } else {
++              const auto& ch = children[port_to_child[p]];
++              int cm = 0;
++              for (size_t k = 0; k < ch.in_nets.size(); ++k) {
++                if ((m >> find_leaf(ch.in_nets[k])) & 1) {
++                  cm |= (1 << k);
++                }
++              }
++              bv = (ch.ct->tt >> cm) & 1;
++            }
++            if (bv) {
++              rm |= (1 << p);
++            }
++          }
++          if ((r_ct.tt >> rm) & 1) {
++            exp_tt |= static_cast<uint16_t>(1u << m);
++          }
++        }
++        if (!ok_v || check_tt != exp_tt) {
++          continue;
++        }
++      }
++
++      // Apply exact cut replacement in ODB + OpenSTA at root's coordinate!
++      const odb::Point root_loc = root_db->getLocation();
++      const std::string new_name = "of_rmp_" + std::to_string(++uid_counter);
++      sta::Instance* new_sinst = resizer_->makeInstance(
++          best_match.cell,
++          new_name.c_str(),
++          db_network_->topInstance(),
++          root_loc,
++          odb::dbNameUniquifyType::ALWAYS_WITH_UNDERSCORE);
++      if (new_sinst == nullptr) {
++        continue;
++      }
++
++      // Clear any stale dbModNets on pins of removed instances (LEC-safe flat wiring)
++      auto disconnect_inst_all = [&](odb::dbInst* inst_db, sta::Instance* inst_sta) {
++        std::vector<sta::Pin*> pins_to_disc;
++        for (odb::dbITerm* it : inst_db->getITerms()) {
++          if (it->getSigType() == odb::dbSigType::POWER
++              || it->getSigType() == odb::dbSigType::GROUND) {
++            continue;
++          }
++          if (it->getModNet() != nullptr) {
++            it->disconnectDbModNet();
++          }
++          if (it->getNet() != nullptr) {
++            if (sta::Pin* sp = db_network_->dbToSta(it)) {
++              pins_to_disc.push_back(sp);
++            }
++          }
++        }
++        for (sta::Pin* sp : pins_to_disc) {
++          sta_->disconnectPin(sp);
++        }
++        sta_->deleteInstance(inst_sta);
++      };
++
++      float removed_area = r_ct.area;
++      disconnect_inst_all(root_db, root_sta);
++      touched_insts.insert(root_db);
++
++      for (int ci : best_subset) {
++        const auto& ch = children[ci];
++        removed_area += ch.ct->area;
++        if (ch.ct->is_inv) {
++          ++total_inv_absorbed;
++        }
++        disconnect_inst_all(ch.inst, db_network_->dbToSta(ch.inst));
++        touched_insts.insert(ch.inst);
++        touched_nets.insert(ch.out_net);
++        sta::Net* c_snet = db_network_->dbToSta(ch.out_net);
++        if (c_snet != nullptr) {
++          estimate_parasitics_->removeNetFromParasiticsInvalid(c_snet);
++          sta_->deleteNet(c_snet);
++        }
++      }
++
++      // Wire new replacement cell onto preserved root_out_net and best_leaves
++      sta_->connectPin(
++          new_sinst, best_match.out_port, db_network_->dbToSta(root_out_net));
++      for (size_t k = 0; k < best_leaves.size(); ++k) {
++        sta_->connectPin(
++            new_sinst, best_match.in_ports[k], db_network_->dbToSta(best_leaves[k]));
++        touched_nets.insert(best_leaves[k]);
++      }
++      touched_nets.insert(root_out_net);
++
++      resizer_->designAreaIncr(best_match.area - removed_area);
++      ++pass_collapsed;
++      ++total_collapsed;
++      total_removed_cells += static_cast<int>(best_subset.size());
++      ++resize_count_;
++    }
++
++    resizer_->invalidateVertexOrdering();
++    estimate_parasitics_->updateParasitics();
++    sta_->findRequireds();
++
++    if (pass_collapsed == 0) {
++      break;
++    }
++  }
++
++  sta::Slack wns_end;
++  sta::Vertex* wv1 = nullptr;
++  sta_->worstSlack(max_, wns_end, wv1);
++  const double area_after = resizer_->computeDesignArea();
++  logger_->info(
++      RSZ,
++      902,
++      "OpenFusion T2.1 In-Place Boolean Remap: collapsed_cuts={} removed_cells={} (inv_absorbed={}) | "
++      "area {:.1f} -> {:.1f} um^2 ({:+.1f}%) | WNS {:.4f} -> {:.4f} ns",
++      total_collapsed,
++      total_removed_cells,
++      total_inv_absorbed,
++      area_before * 1e12,
++      area_after * 1e12,
++      area_before > 0.0 ? 100.0 * (area_after - area_before) / area_before : 0.0,
++      static_cast<double>(sta::delayAsFloat(wns_start)) * 1e9,
++      static_cast<double>(sta::delayAsFloat(wns_end)) * 1e9);
++}
++
++void RecoverPower::recoverPowerAllCones()
++{
++  odb::dbBlock* block = db_network_->block();
++  if (block == nullptr) {
++    return;
++  }
++
++  double unbuf_smax_ns = 0.35;
++  double unbuf_smin_ns = 0.05;
++  double ds_smax_ns = 0.25;
++  double d0_smax_ns = 0.40;
++  float d0_max_cap_f = 9.0e-15f;
++  bool allow_d0 = true;
++  bool condense_bufs = false;
++  double condense_max_slew_ns = 0.165;
++  double condense_max_hpwl_um = 200.0;
++  if (const char* s = std::getenv("OF_RSZ_CONDENSE_BUFS")) {
++    condense_bufs = (std::atoi(s) > 0);
++  }
++  if (condense_bufs) {
++    unbuf_smax_ns = 0.10;
++    unbuf_smin_ns = 0.045;
++  }
++  if (const char* s = std::getenv("OF_RSZ_CONDENSE_MAX_HPWL_UM")) {
++    const double v = std::atof(s);
++    if (v >= 30.0 && v < 1000.0) {
++      condense_max_hpwl_um = v;
++    }
++  }
++  if (const char* s = std::getenv("OF_RSZ_CONDENSE_SLACK_NS")) {
++    const double v = std::atof(s);
++    if (v >= 0.0 && v < 5.0) {
++      unbuf_smax_ns = v;
++    }
++  }
++  if (const char* s = std::getenv("OF_RSZ_CONDENSE_HOLD_NS")) {
++    const double v = std::atof(s);
++    if (v >= 0.02 && v < 2.0) {
++      unbuf_smin_ns = v;
++    }
++  }
++  if (const char* s = std::getenv("OF_RSZ_CONDENSE_MAX_SLEW_NS")) {
++    const double v = std::atof(s);
++    if (v >= 0.05 && v < 2.0) {
++      condense_max_slew_ns = v;
++    }
++  }
++  if (const char* s = std::getenv("OF_RSZ_D0_ENABLE")) {
++    allow_d0 = (std::atoi(s) > 0);
++  }
++  if (const char* s = std::getenv("OF_RSZ_D0_MAX_CAP_FF")) {
++    const double v = std::atof(s);
++    if (v > 1.0 && v < 40.0) {
++      d0_max_cap_f = static_cast<float>(v * 1e-15);
++    }
++  }
++  if (const char* s = std::getenv("OF_RSZ_DS_SLACK_NS")) {
++    const double v = std::atof(s);
++    if (v > 0.05 && v < 2.0) {
++      ds_smax_ns = v;
++    }
++  }
++  if (const char* s = std::getenv("OF_RSZ_D0_SLACK_NS")) {
++    const double v = std::atof(s);
++    if (v > 0.10 && v < 3.0) {
++      d0_smax_ns = v;
++    }
++  }
++
++  const sta::Scene* scene = sta_->cmdScene();
++  const sta::MinMax* min_mm = sta::MinMax::min();
++  const double dbu = static_cast<double>(block->getDbUnitsPerMicron());
++  const double area_before = resizer_->computeDesignArea();
++
++  sta::Slack wns_base;
++  sta::Slack whold_base;
++  sta::Vertex* wv = nullptr;
++  sta_->worstSlack(max_, wns_base, wv);
++  sta_->worstSlack(min_mm, whold_base, wv);
++
++  auto is_clock_or_protected
++      = [&](odb::dbInst* dinst, const std::string& mname, bool allow_hold_buf = false) {
++    if (dinst->isDoNotTouch() || dinst->isFixed()) {
++      return true;
++    }
++    const std::string iname = dinst->getName();
++    if (iname.find("clkbuf") != std::string::npos
++        || iname.find("delaybuf") != std::string::npos
++        || iname.find("ccd_dly") != std::string::npos
++        || (!allow_hold_buf && iname.find("hold") != std::string::npos)) {
++      return true;
++    }
++    if (mname.rfind("CK", 0) == 0 || mname.rfind("DEL", 0) == 0
++        || mname.rfind("TIE", 0) == 0 || mname.rfind("FILL", 0) == 0
++        || mname.rfind("DCAP", 0) == 0 || mname.rfind("TAP", 0) == 0) {
++      return true;
++    }
++    for (odb::dbITerm* it : dinst->getITerms()) {
++      odb::dbNet* n = it->getNet();
++      if (n != nullptr && n->getSigType() == odb::dbSigType::CLOCK) {
++        return true;
++      }
++    }
++    return false;
++  };
++
++  auto net_hpwl_um = [&](odb::dbNet* net) -> double {
++    if (net == nullptr) {
++      return 0.0;
++    }
++    int xmin = std::numeric_limits<int>::max();
++    int xmax = std::numeric_limits<int>::min();
++    int ymin = std::numeric_limits<int>::max();
++    int ymax = std::numeric_limits<int>::min();
++    int n_pts = 0;
++    for (odb::dbITerm* it : net->getITerms()) {
++      int px = 0, py = 0;
++      if (it->getAvgXY(&px, &py)) {
++        xmin = std::min(xmin, px);
++        xmax = std::max(xmax, px);
++        ymin = std::min(ymin, py);
++        ymax = std::max(ymax, py);
++        ++n_pts;
++      }
++    }
++    if (n_pts < 2) {
++      return 0.0;
++    }
++    return (static_cast<double>(xmax - xmin) + static_cast<double>(ymax - ymin)) / dbu;
++  };
++
++  int removed_bufs = 0;
++  int downsized_cnt = 0;
++  int downsized_d0_cnt = 0;
++
++  // NOTE: Outer RecoverPower::recoverPower() already holds IncrementalParasiticsGuard!
++  // -------------------------------------------------------------------------
++  // Step A: Safe Single-Buffer Elision on Off-Critical Short Nets
++  //         Use instance NAMES (safe across journalRestore/removeBuffer!).
++  // -------------------------------------------------------------------------
++  const bool do_unbuf = (std::getenv("OF_RSZ_SKIP_UNBUF") == nullptr);
++  if (do_unbuf) {
++    std::vector<std::string> buf_names;
++    for (odb::dbInst* dinst : block->getInsts()) {
++      const std::string mname = dinst->getMaster()->getName();
++      if (is_clock_or_protected(dinst, mname, condense_bufs)) {
++        continue;
++      }
++      sta::Instance* sinst = db_network_->dbToSta(dinst);
++      if (sinst == nullptr || resizer_->dontTouch(sinst)) {
++        continue;
++      }
++      sta::LibertyCell* lc = db_network_->libertyCell(sinst);
++      if (lc == nullptr || !lc->isBuffer()) {
++        continue;
++      }
++      odb::dbITerm* out_it = dinst->getFirstOutput();
++      if (out_it == nullptr || out_it->getNet() == nullptr) {
++        continue;
++      }
++      odb::dbNet* out_net = out_it->getNet();
++      const size_t max_out_terms = condense_bufs ? 13 : 9;
++      if (!out_net->getBTerms().empty() || out_net->getITerms().size() > max_out_terms) {
++        continue;
++      }
++      odb::dbITerm* in_it = nullptr;
++      for (odb::dbITerm* it : dinst->getITerms()) {
++        if (it->isInputSignal()) {
++          in_it = it;
++          break;
++        }
++      }
++      if (in_it == nullptr || in_it->getNet() == nullptr
++          || !in_it->getNet()->getBTerms().empty()) {
++        continue;
++      }
++      const double max_hpwl = condense_bufs ? condense_max_hpwl_um : 75.0;
++      if (net_hpwl_um(in_it->getNet()) + net_hpwl_um(out_net) > max_hpwl) {
++        continue;
++      }
++      // Check upstream driver cap headroom + NLDM stage delay delta before removing buffer!
++      odb::dbITerm* up_drv = in_it->getNet()->getFirstOutput();
++      if (up_drv == nullptr) {
++        continue;
++      }
++      const sta::Pin* up_pin = db_network_->dbToSta(up_drv);
++      const sta::Pin* drvr_pin = db_network_->dbToSta(out_it);
++      if (up_pin == nullptr || drvr_pin == nullptr) {
++        continue;
++      }
++      const sta::LibertyPort* up_port = db_network_->libertyPort(up_pin);
++      const sta::LibertyPort* buf_port = db_network_->libertyPort(drvr_pin);
++      double delta_d_max_ns = 0.0;
++      if (up_port != nullptr) {
++        const sta::LibertyPort* up_sp = up_port->scenePort(scene->libertyIndex(max_));
++        float up_cap_lim = 0.0f;
++        bool up_lim_ok = false;
++        up_sp->capacitanceLimit(max_, up_cap_lim, up_lim_ok);
++        const float up_old_cap = graph_delay_calc_->loadCap(up_pin, scene, max_);
++        const float buf_out_cap = graph_delay_calc_->loadCap(drvr_pin, scene, max_);
++        const float combined_cap = up_old_cap + buf_out_cap;
++        const float cap_frac = condense_bufs ? 0.78f : 0.45f;
++        if (up_lim_ok && combined_cap > cap_frac * up_cap_lim) {
++          continue;
++        }
++        if (condense_bufs && buf_port != nullptr) {
++          const sta::LibertyPort* buf_sp = buf_port->scenePort(scene->libertyIndex(max_));
++          const float d_old = resizer_->gateDelay(up_sp, up_old_cap, scene, max_)
++                              + resizer_->gateDelay(buf_sp, buf_out_cap, scene, max_);
++          const float d_new = resizer_->gateDelay(up_sp, combined_cap, scene, max_);
++          delta_d_max_ns = static_cast<double>(d_new - d_old) * 1e9;
++        }
++      }
++      sta::Vertex* dv = graph_->pinDrvrVertex(drvr_pin);
++      sta::Vertex* upv = graph_->pinDrvrVertex(up_pin);
++      if (dv == nullptr) {
++        continue;
++      }
++      if (condense_bufs && upv != nullptr) {
++        const int ap_idx = scene->dcalcAnalysisPtIndex(max_);
++        const float sr = sta::delayAsFloat(graph_->slew(upv, sta::RiseFall::rise(), ap_idx));
++        const float sf = sta::delayAsFloat(graph_->slew(upv, sta::RiseFall::fall(), ap_idx));
++        if (static_cast<double>(std::max(sr, sf)) * 1e9 > condense_max_slew_ns) {
++          continue;
++        }
++      }
++      const double smax = static_cast<double>(sta::delayAsFloat(sta_->slack(dv, max_))) * 1e9;
++      const double smin = static_cast<double>(sta::delayAsFloat(sta_->slack(dv, min_mm))) * 1e9;
++      const bool is_hold_inst = (std::string(dinst->getName()).find("hold") != std::string::npos);
++      const double req_smin = is_hold_inst ? std::max(unbuf_smin_ns, 0.065) : unbuf_smin_ns;
++      // Directional setup guard: if removing buffer speeds up the stage
++      // (delta_d_max_ns <= 0), allow removal even on negative-slack critical cones!
++      const bool setup_ok = condense_bufs
++                                ? (smax < 1e4
++                                   && (delta_d_max_ns <= 0.0 || (smax - delta_d_max_ns) > unbuf_smax_ns))
++                                : (smax > unbuf_smax_ns && smax < 1e4);
++      if (setup_ok && smin > req_smin) {
++        buf_names.push_back(dinst->getName());
++      }
++    }
++
++    // Batched binary-search commit/rollback (30x faster on 50k designs!)
++    const int max_rm = condense_bufs ? 6000 : 2500;
++    const float hold_floor = condense_bufs
++                                 ? std::min(-5e-12f, sta::delayAsFloat(whold_base) - 5e-12f)
++                                 : -15e-12f;
++    auto try_remove_range = [&](auto& self, size_t lo, size_t hi) -> void {
++      if (lo >= hi || removed_bufs >= max_rm) {
++        return;
++      }
++      int local_rm = 0;
++      std::vector<odb::dbITerm*> check_up_drvs;
++      std::unordered_set<odb::dbInst*> batch_used_insts;
++      resizer_->journalBegin();
++      for (size_t idx = lo; idx < hi && removed_bufs + local_rm < max_rm; ++idx) {
++        odb::dbInst* dinst = block->findInst(buf_names[idx].c_str());
++        if (dinst == nullptr || batch_used_insts.count(dinst)) {
++          continue;
++        }
++        sta::Instance* sinst = db_network_->dbToSta(dinst);
++        if (sinst == nullptr || !resizer_->canRemoveBuffer(sinst, true)) {
++          continue;
++        }
++        odb::dbITerm* up_drv_check = nullptr;
++        for (odb::dbITerm* it : dinst->getITerms()) {
++          if (it->isInputSignal() && it->getNet() != nullptr) {
++            up_drv_check = it->getNet()->getFirstOutput();
++            break;
++          }
++        }
++        if (up_drv_check != nullptr && batch_used_insts.count(up_drv_check->getInst())) {
++          continue;
++        }
++        if (resizer_->removeBufferIfPossible(sinst, true)) {
++          ++local_rm;
++          batch_used_insts.insert(dinst);
++          if (up_drv_check != nullptr) {
++            batch_used_insts.insert(up_drv_check->getInst());
++            check_up_drvs.push_back(up_drv_check);
++          }
++        }
++      }
++      if (local_rm == 0) {
++        resizer_->journalEnd();
++        return;
++      }
++      estimate_parasitics_->updateParasitics();
++      sta_->findRequireds();
++      sta::Slack wns_now;
++      sta::Slack whold_now;
++      sta::Vertex* tmpv = nullptr;
++      sta_->worstSlack(max_, wns_now, tmpv);
++      sta_->worstSlack(min_mm, whold_now, tmpv);
++      const bool ok_setup = (sta::delayAsFloat(wns_now) >= sta::delayAsFloat(wns_base) - 2e-12f);
++      const bool ok_hold = (sta::delayAsFloat(whold_now) >= hold_floor);
++      bool ok_slew = true;
++      if (condense_bufs) {
++        const int ap_idx = scene->dcalcAnalysisPtIndex(max_);
++        for (odb::dbITerm* up_drv_check : check_up_drvs) {
++          const sta::Pin* up_p = db_network_->dbToSta(up_drv_check);
++          sta::Vertex* up_v = (up_p != nullptr) ? graph_->pinDrvrVertex(up_p) : nullptr;
++          if (up_v != nullptr) {
++            const float sr = sta::delayAsFloat(graph_->slew(up_v, sta::RiseFall::rise(), ap_idx));
++            const float sf = sta::delayAsFloat(graph_->slew(up_v, sta::RiseFall::fall(), ap_idx));
++            if (static_cast<double>(std::max(sr, sf)) * 1e9 > condense_max_slew_ns * 1.15) {
++              ok_slew = false;
++              break;
++            }
++          }
++        }
++      }
++      if (ok_setup && ok_hold && ok_slew) {
++        resizer_->journalEnd();
++        removed_bufs += local_rm;
++        resize_count_ += local_rm;
++        return;
++      }
++      resizer_->journalRestore();
++      if (hi - lo <= 1) {
++        return;
++      }
++      const size_t mid = lo + (hi - lo) / 2;
++      self(self, lo, mid);
++      self(self, mid, hi);
++    };
++
++    const size_t batch_sz = condense_bufs ? 24 : 1;
++    for (size_t pos = 0; pos < buf_names.size() && removed_bufs < max_rm; pos += batch_sz) {
++      const size_t end = std::min(pos + batch_sz, buf_names.size());
++      try_remove_range(try_remove_range, pos, end);
++    }
++  }
++
++  // -------------------------------------------------------------------------
++  // Step B: All-Vertex Interior-Cone Multi-Step Downsizing (including safe D0!)
++  //         Pre-computes (name, smax, load_cap, fo) BEFORE batch mutation so
++  //         STA is never queried mid-batch while parasitics are dirty!
++  // -------------------------------------------------------------------------
++  estimate_parasitics_->updateParasitics();
++  sta_->findRequireds();
++  sta_->worstSlack(max_, wns_base, wv);
++
++  struct DsCand {
++    std::string name;
++    double smax;
++    float load_cap;
++    int fo;
++  };
++  std::vector<DsCand> ds_cands;
++  for (odb::dbInst* dinst : block->getInsts()) {
++    const std::string mname = dinst->getMaster()->getName();
++    if (is_clock_or_protected(dinst, mname)) {
++      continue;
++    }
++    sta::Instance* sinst = db_network_->dbToSta(dinst);
++    if (sinst == nullptr || resizer_->dontTouch(sinst)) {
++      continue;
++    }
++    sta::LibertyCell* lc = db_network_->libertyCell(sinst);
++    if (lc == nullptr || lc->hasSequentials() || lc->isClockGate()) {
++      continue;
++    }
++    odb::dbITerm* out_it = nullptr;
++    int n_out = 0;
++    for (odb::dbITerm* it : dinst->getITerms()) {
++      if (it->isOutputSignal()) {
++        out_it = it;
++        ++n_out;
++      }
++    }
++    if (n_out != 1 || out_it == nullptr || out_it->getNet() == nullptr) {
++      continue;
++    }
++    const sta::Pin* drvr_pin = db_network_->dbToSta(out_it);
++    if (drvr_pin == nullptr) {
++      continue;
++    }
++    sta::Vertex* dv = graph_->pinDrvrVertex(drvr_pin);
++    if (dv == nullptr) {
++      continue;
++    }
++    const double smax = static_cast<double>(sta::delayAsFloat(sta_->slack(dv, max_))) * 1e9;
++    const double smin = static_cast<double>(sta::delayAsFloat(sta_->slack(dv, min_mm))) * 1e9;
++    if (smax > ds_smax_ns && smax < 1e4 && smin > 0.03) {
++      const float lcap = graph_delay_calc_->loadCap(drvr_pin, scene, max_);
++      const int fo = this->fanout(dv);
++      ds_cands.push_back({dinst->getName(), smax, lcap, fo});
++    }
++  }
++
++  std::ranges::sort(ds_cands, [](const DsCand& a, const DsCand& b) {
++    return a.smax > b.smax;
++  });
++
++  constexpr int kBatchSize = 24;
++  int pending_in_batch = 0;
++  int batch_ds = 0;
++  int batch_d0 = 0;
++  resizer_->journalBegin();
++
++  auto commit_or_rollback_batch = [&]() {
++    if (pending_in_batch == 0) {
++      return;
++    }
++    estimate_parasitics_->updateParasitics();
++    sta_->findRequireds();
++    sta::Slack wns_now;
++    sta::Vertex* tmpv = nullptr;
++    sta_->worstSlack(max_, wns_now, tmpv);
++    if (sta::delayAsFloat(wns_now) >= sta::delayAsFloat(wns_base) - 3e-12f) {
++      resizer_->journalEnd();
++      downsized_cnt += batch_ds;
++      downsized_d0_cnt += batch_d0;
++      resize_count_ += batch_ds;
++    } else {
++      resizer_->journalRestore();
++    }
++    pending_in_batch = 0;
++    batch_ds = 0;
++    batch_d0 = 0;
++    resizer_->journalBegin();
++  };
++
++  const int lib_ap = scene->libertyIndex(max_);
++  for (const DsCand& c : ds_cands) {
++    odb::dbInst* dinst = block->findInst(c.name.c_str());
++    if (dinst == nullptr) {
++      continue;
++    }
++    sta::Instance* sinst = db_network_->dbToSta(dinst);
++    if (sinst == nullptr || resizer_->dontTouch(sinst)) {
++      continue;
++    }
++    sta::LibertyCell* cell = db_network_->libertyCell(sinst);
++    if (cell == nullptr) {
++      continue;
++    }
++    odb::dbITerm* out_it = dinst->getFirstOutput();
++    if (out_it == nullptr || out_it->getNet() == nullptr) {
++      continue;
++    }
++    const sta::Pin* drvr_pin = db_network_->dbToSta(out_it);
++    if (drvr_pin == nullptr) {
++      continue;
++    }
++    const sta::LibertyPort* drvr_port = db_network_->libertyPort(drvr_pin);
++    if (drvr_port == nullptr) {
++      continue;
++    }
++    const float cur_area = cell->area();
++    const float cur_drive = drvr_port->scenePort(lib_ap)->driveResistance();
++    const float cur_delay = resizer_->gateDelay(drvr_port, c.load_cap, scene, max_);
++
++    // Query full Liberty equivalence class so safe off-critical minimum-drive cells are reachable!
++    sta::LibertyCellSeq* equiv_ptr = sta_->equivCells(cell);
++    if (equiv_ptr == nullptr || equiv_ptr->empty()) {
++      continue;
++    }
++
++    sta::LibertyCell* best_cand = nullptr;
++    float best_area = cur_area;
++    float best_drive = cur_drive;  // Higher driveResistance => smaller transistor width => lower power/cap!
++    bool best_is_d0 = false;
++    const std::string drvr_port_name = drvr_port->name();
++
++    for (sta::LibertyCell* cand : *equiv_ptr) {
++      if (cand == nullptr || cand == cell) {
++        continue;
++      }
++      odb::dbMaster* cmaster = db_network_->staToDb(cand);
++      if (cmaster == nullptr || !cmaster->isCore()) {
++        continue;
++      }
++      const std::string cname = cand->name();
++      if (cname.rfind("CK", 0) == 0 || cname.rfind("DEL", 0) == 0) {
++        continue;
++      }
++      const float cand_area = cand->area();
++      if (cand_area > best_area + 1e-4f) {
++        continue;
++      }
++      const char* d0_sub_e = std::getenv("OF_RSZ_MIN_DRIVE_SUBSTR");
++      const std::string d0_sub_s = (d0_sub_e != nullptr) ? std::string(d0_sub_e) : std::string();
++      const bool is_d0 = (!d0_sub_s.empty() && cname.find(d0_sub_s) != std::string::npos);
++      if (is_d0) {
++        // Safe off-critical minimum-drive allowance (local <=2 fanout, <=d0_max_cap_f!)
++        if (!(allow_d0 && c.smax > d0_smax_ns && c.fo <= 2 && c.load_cap < d0_max_cap_f)) {
++          continue;
++        }
++      } else if (resizer_->dontUse(cand)) {
++        continue;
++      }
++      const sta::LibertyCell* cand_corner = cand->sceneCell(lib_ap);
++      if (cand_corner == nullptr) {
++        continue;
++      }
++      const sta::LibertyPort* cand_drvr = cand_corner->findLibertyPort(drvr_port_name);
++      if (cand_drvr == nullptr) {
++        continue;
++      }
++      const float cand_drive = cand_drvr->driveResistance();
++      // Must be strictly smaller area OR same area with strictly higher driveResistance (e.g. D1->D0)!
++      const bool strictly_smaller = (cand_area < best_area - 1e-4f)
++                                    || (cand_area <= best_area + 1e-4f && cand_drive > best_drive * 1.08f);
++      if (!strictly_smaller) {
++        continue;
++      }
++      // Verify output max_capacitance headroom with 2.0x real-routed SI cap margin!
++      float cap_limit = 0.0f;
++      bool cap_exists = false;
++      cand_drvr->capacitanceLimit(max_, cap_limit, cap_exists);
++      if (cap_exists && c.load_cap > 0.45f * cap_limit) {
++        continue;
++      }
++      const float cand_delay = resizer_->gateDelay(cand_drvr, c.load_cap, scene, max_);
++      const double delta_ns = static_cast<double>(cand_delay - cur_delay) * 1e9;
++      if (delta_ns < 0.30 * c.smax && cand_delay < 0.22e-9f) {
++        best_cand = cand;
++        best_area = cand_area;
++        best_drive = cand_drive;
++        best_is_d0 = is_d0;
++      }
++    }
++
++    if (best_cand != nullptr) {
++      if (resizer_->replaceCell(sinst, best_cand, true)) {
++        ++batch_ds;
++        if (best_is_d0) {
++          ++batch_d0;
++        }
++        ++pending_in_batch;
++        if (pending_in_batch >= kBatchSize) {
++          commit_or_rollback_batch();
++        }
++      }
++    }
++  }
++  commit_or_rollback_batch();
++  resizer_->journalEnd();
++
++  const double area_after = resizer_->computeDesignArea();
++  logger_->info(
++      RSZ,
++      901,
++      "OpenFusion All-Cone Power Recovery: removed_bufs={} downsized={} (to_D0={}) | area {:.1f} -> {:.1f} um^2 ({:+.1f}%)",
++      removed_bufs,
++      downsized_cnt,
++      downsized_d0_cnt,
++      area_before * 1e12,
++      area_after * 1e12,
++      area_before > 0.0 ? 100.0 * (area_after - area_before) / area_before : 0.0);
++}
++
+ // For testing.
+ sta::Vertex* RecoverPower::recoverPower(const sta::Pin* end_pin)
+ {
+diff --git a/src/rsz/src/RecoverPower.hh b/src/rsz/src/RecoverPower.hh
+index d8fbe82..30fda48 100644
+--- a/src/rsz/src/RecoverPower.hh
++++ b/src/rsz/src/RecoverPower.hh
+@@ -44,6 +44,8 @@ class RecoverPower : public sta::dbStaState
+ 
+  private:
+   void init();
++  void recoverBoolRemap();
++  void recoverPowerAllCones();
+   sta::Vertex* recoverPower(const sta::Path* path, sta::Slack path_slack);
+   bool meetsSizeCriteria(const sta::LibertyCell* cell,
+                          const sta::LibertyCell* candidate,

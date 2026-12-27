@@ -1,0 +1,46 @@
+# OpenFusion Technical Architecture
+
+OpenFusion is a **100% open-source, PDK-agnostic physical-synthesis, clock-data co-optimization, coupled parasitic extraction, crosstalk-aware STA, and closed-loop surgical post-route ECO framework** built directly on upstream **Yosys + ABC + OpenROAD (26Q2) + OpenRCX + OpenSTA**.
+
+## End-to-End Flow
+
+```mermaid
+flowchart LR
+    RTL["RTL (Unmodified Verilog)"] --> S1["1. OpenFusion Synthesis\n(Arith Hoist + Shift-Transparent FMA\n+ Compound Prefix + Auto-ICG + Timing ABC)"]
+    S1 --> P1["2. OpenFusion Placement\n(Virtual-Only GPL + ICG-to-Sink\nCo-Attraction)"]
+    P1 --> C1["3. OpenFusion CTS + CCD\n(Deadband Skew Balance + Clk/ICG Downsize\n+ Leaf-Subdomain 4-Pass TNS Useful Skew)"]
+    C1 --> R1["4. Route + In-Place Logic/Buf Compaction\n(FuncExpr Bool Remap + Batched Buf Condense\n+ Upper-Layer 2S NDR Elevation)"]
+    R1 --> X1["5. OpenFusion-PEX (OpenRCX)\n2.5D Coupled SPEF (TT/SS/FF or WC/BC)"]
+    X1 --> T1["6. OpenFusion-STA (Miller SI)\nPass-1 Windows -> MCF=1+/-k_SI\n-> Pass-2 SI-Aware OpenSTA"]
+    T1 --> E1["7. Surgical Post-Route ECO\n(R2R Miller-SI Sizing/Pin-Swap +\nSafe Power Recovery + Net-Halo Incremental Route)"]
+    E1 --> G1["8. Fresh Post-ECO OpenRCX\n+ Miller-SI Rollback Guard"]
+    G1 --> SIGN["Signoff-Ready ODB / DEF / SPEF"]
+```
+
+## Module Breakdown
+
+### 1. Synthesis Transforms (`openfusion/synth/`)
+- **`yosys_arith_hoist.py`**: Hoists conditional arithmetic MUX chains and eliminates width-subsumed redundant adders before `alumacc`.
+- **`yosys_csa_macc.py`**: Three-pass datapath fusion engine (all `4/4` Yosys SAT-proven in `benchmarks/sky130hd/scripts/verify_passes_sat.sh`):
+  - **Pass 1 (Late-Addend-Aware Shift-Transparent FMA)**: Detects `(A * B) << shift + addend + ci` across constant wire shifts (such as IEEE-754 FMA accumulators), compresses early-arriving Modified Radix-4 Booth partial products first down to 2 carry-save rows, and merges the late-arriving shifted addend in a single 3:2 FA stage — eliminating the intermediate carry-propagate adder.
+  - **Pass 2 (Compound Late-Complement Parallel Prefix)**: Computes `-(row_a + row_b) === (~row_a) + (~row_b) + 2 (mod 2^W)` in parallel with the positive Kogge-Stone adder (both fused onto FMA trees and on standalone `|A ± B|` `$alu` units), eliminating serial negation adders on the critical path.
+  - **Pass 3 (Multi-Operand CSA + Booth-4 MAC)**: Compresses remaining `$macc`/`$mul` bit-heaps into log-depth CSA trees feeding Kogge-Stone parallel-prefix adders (`sky130_lcu_ks.v`). Recommends `--generic` so ABC optimizes across continuous arithmetic cones without hard-cell arrival walls.
+- **`yosys_auto_icg.py` & `clean_dead_icg.py`**: Automatically infers clock-enable register banks onto standard-cell ICGs (`--icg-cell` configurable for any PDK) and prunes constant-disabled/zero-fanout ICGs.
+
+### 2. Optional OpenROAD 26Q2 C++ Extensions (`patches/openroad_26q2_openfusion.patch`)
+12 files (`+2,742 / -15` lines), 100% PDK-agnostic, default-off behind `OF_*` environment variables (see [`patches/README.md`](patches/README.md)):
+- **GPL (`src/gpl`)**: Dead-zoned ICG-to-sink attraction during Nesterov placement (`OF_GPL_ICG_WEIGHT`) + virtual-only high-overflow timing-driven placement (`OF_GPL_KEEP_RESIZE_OVERFLOW`) preventing premature placement buffer bloat.
+- **CTS (`src/cts`)**: Deadband structural clock-skew balancing (`OF_CTS_MAX_DELAYBUF_PAD`, `OF_CTS_SKEW_DEADBAND_NS`), bottom-up Liberty-slew clock/ICG downsizing (`OF_CTS_DOWNSIZE_CLK`), and bounded useful-skew CCD with shared-tree hoisting, large post-ICG leaf-`clkbuf` subdomain splitting (`OF_CTS_CCD_LEAF_SUBDOMAINS`), and 4-pass TNS-weighted relaxation (`OF_CTS_CCD_TNS_PASS`).
+- **RSZ (`src/rsz`)**: In-place physical-aware Boolean cut & inverter-phase remapper (`OF_RSZ_BOOL_REMAP`) using OpenSTA `sta::FuncExpr` truth tables with mathematical equivalence self-verification + guarded directional-NLDM batched buffer condensation (`OF_RSZ_CONDENSE_BUFS`) + all-cone off-critical safe power recovery (`OF_RSZ_CONE_POWER_RECOVERY`).
+- **GRT (`src/grt`)**: Critical / Miller-SI victim upper-layer elevation (`OF_GRT_ELEVATE_NETS_FILE`, `OF_GRT_ELEVATE_MIN_LAYER`) paired with upper-layer-only 2-track NDR (`OF_SI_2S_UPPER`) to strip lateral coupling without touching lower-layer pin escape.
+- **DRT I/O (`src/drt/src/io/io.cpp`)**: Surgical incremental net-halo ECO wire preservation (`OF_DRT_ECO_INCR`, `OF_DRT_ECO_HALO_NETS_FILE`) and upstream `io::Writer::updateDbConn` partial-NDR null-safety fix.
+- **EST (`src/est`)**: Upstream `EST-0104` bug fix clearing `parasitics_invalid_` in `EstimateParasitics::estimateGlobalRouteRC`.
+
+### 3. OpenFusion-PEX & Timing-Window Miller SI (`openfusion/sta_pex/`)
+- **`of_pex_sta.tcl`**: Runs OpenRCX 2.5D coupled extraction (`-coupling_threshold 0.1`), dumps Pass-1 OpenSTA switching windows, invokes `of_si_miller.py`, and executes Pass-2 SI-aware OpenSTA (supports standalone mode on any routed `.odb` via `OF_PEX_STA_STANDALONE=1`).
+- **`of_si_miller.py`**: Resolves OpenSTA's `1.0×` grounded-coupling blindspot. Handles canonical-order OpenRCX `*CAP` pairs with automatic victim/aggressor orientation from `*CONN` (zero `STA-1653/1655` warnings), computes physical timing-window overlap (`±1.5 × slew` guard) and slew-ratio coupling factor $k_{\mathrm{SI}} \in [0, 1]$, and emits node-level effective SPEFs (`MCF_setup = 1 + k_SI`, `MCF_hold = 1 - k_SI`).
+- **`of_audit_spef_corr.py`**: Independent per-net SPEF auditor computing Pearson $r$, total sum ratio, median bias, and P90 error across $C_{\mathrm{total}}$, $C_{\mathrm{gnd}}$, $C_{\mathrm{cc}}$, and $R_{\mathrm{total}}$.
+
+### 4. Closed-Loop Post-Route ECO (`openfusion/pnr/`)
+- **`odb_openfusion.tcl`**: OpenDB Tcl helpers (serial buffer cleanup, spatial ICG co-placement/sizing, post-CTS clock downsizing for stock OpenROAD binaries).
+- **`of_postroute_eco.tcl` & `run_postroute_eco.sh`**: Single-command closed-loop Miller-SI ECO running Pass-1 `of_pex_sta.tcl` -> R2R-focused setup sizing/pin-swapping + safe power recovery + hold closure + incremental/clean reroute -> Pass-2 fresh `of_pex_sta.tcl` + automated rollback guard on timing regression.

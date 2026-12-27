@@ -1,0 +1,5 @@
+Design,Flow,Period_ns,Cells,Area_um2,FFs,ICGs,Synth_Wall_s,TT_Buf_Depth,TT_Buf_R2R_WNS_ns,TT_Buf_Fmax_MHz,SS_Buf_R2R_WNS_ns,SS_Buf_Fmax_MHz,TT_Power_Total_mW,TT_Power_Seq_mW,TT_Power_Comb_mW,TT_Power_Clk_mW
+ibex,stock,10.0,15474,125962.1,2005,0,14.72,45,-11.8623,45.74,-118.3751,7.79,51.4,10.6,40.8,0.0
+ibex,openfusion,10.0,14857,115459.5,2005,73,31.34,44,0.7645,108.28,-28.2203,26.16,44.1,2.26,41.5,0.407
+cv32e40p,stock,15.0,54771,407915.0,4139,2,0.0,112,-21.5816,27.34,-161.2842,5.67,10.7,3.74,6.53,0.473
+cv32e40p,openfusion,15.0,63107,403664.6,4139,141,239.96,76,-6.2328,47.1,-82.8786,10.22,4.28,1.6,2.17,0.515
