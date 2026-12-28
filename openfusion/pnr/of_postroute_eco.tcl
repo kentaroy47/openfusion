@@ -26,6 +26,12 @@
 #     ECO_INCR_ROUTE  : 1 uses surgical net-halo incremental FlexDR (requires patched OpenROAD; default 0)
 #     ECO_HALO_UM     : spatial halo around changed instances in um when ECO_INCR_ROUTE=1 (default 2.5)
 #     ECO_CONDENSE_BUFS: 1 enables T2.2 directional-NLDM batched buffer condensation (default 0)
+#     ECO_CRIT_SIZER_SPEF: 1 enables live-SPEF critical-path sizer (OF_RSZ_CRIT_SIZER_SPEF=1; default 0)
+#     ECO_PIN_SWAP    : 1 enables exact FuncExpr critical pin swapping (OF_RSZ_PIN_SWAP=1; default 0)
+#     ECO_CRIT_DEBUF  : 1 enables critical-path redundant buffer removal (OF_RSZ_CRIT_DEBUFFER=1; default 0)
+#     ECO_CLONE_DRIVERS: 1 enables 2-way spatial cloning of high-fanout critical drivers (default 0)
+#     ECO_POSTROUTE_CCD: 1 runs post-route live-SPEF useful-skew CCD via of_run_postroute_ccd (default 0)
+#     ECO_MULTITIER_NDR: 1 applies PDK-agnostic 4-tier 1W spacing NDR via of_multitier_ndr.tcl (default 0)
 #     ECO_ELEVATE_TOP_N: elevate Top-N Miller-SI victims onto upper metal layers with 2S spacing (default 0)
 #     SI_VICTIMS_WC   : optional path to si_victims_wc.rpt from of_si_miller.py
 #     UPPER_LAYERS    : upper metal layers for 2S NDR elevation (e.g. "met4 met5" or "M4 M5 M6 M7")
@@ -63,7 +69,14 @@ set max_util   84;          if {[info exists env(ECO_MAX_UTIL)]}     { set max_u
 set incr_rt    0;           if {[info exists env(ECO_INCR_ROUTE)]}      { set incr_rt    $env(ECO_INCR_ROUTE) }
 set halo_um    2.5;         if {[info exists env(ECO_HALO_UM)]}         { set halo_um    $env(ECO_HALO_UM) }
 set do_cond    0;           if {[info exists env(ECO_CONDENSE_BUFS)]}   { set do_cond    $env(ECO_CONDENSE_BUFS) }
+set do_csizer  0;           if {[info exists env(ECO_CRIT_SIZER_SPEF)]} { set do_csizer  $env(ECO_CRIT_SIZER_SPEF) }
+set do_pswap   0;           if {[info exists env(ECO_PIN_SWAP)]}        { set do_pswap   $env(ECO_PIN_SWAP) }
+set do_cdebuf  0;           if {[info exists env(ECO_CRIT_DEBUF)]}      { set do_cdebuf  $env(ECO_CRIT_DEBUF) }
+set do_clone   0;           if {[info exists env(ECO_CLONE_DRIVERS)]}   { set do_clone   $env(ECO_CLONE_DRIVERS) }
+set do_pr_ccd  0;           if {[info exists env(ECO_POSTROUTE_CCD)]}   { set do_pr_ccd  $env(ECO_POSTROUTE_CCD) }
+set do_mt_ndr  0;           if {[info exists env(ECO_MULTITIER_NDR)]}   { set do_mt_ndr  $env(ECO_MULTITIER_NDR) }
 set elev_n     0;           if {[info exists env(ECO_ELEVATE_TOP_N)]}   { set elev_n     $env(ECO_ELEVATE_TOP_N) }
+set script_dir [file dirname [file normalize [info script]]]
 set si_rpt_wc  "";          if {[info exists env(SI_VICTIMS_WC)]}       { set si_rpt_wc  $env(SI_VICTIMS_WC) }
 set upper_lyrs "";          if {[info exists env(UPPER_LAYERS)]}        { set upper_lyrs $env(UPPER_LAYERS) }
 set elev_min_l 4;           if {[info exists env(UPPER_NDR_MIN_LAYER)]} { set elev_min_l $env(UPPER_NDR_MIN_LAYER) }
@@ -176,6 +189,7 @@ proc of_safe_power_eco {min_slack_ns max_slew_ns} {
 }
 
 proc of_eco_legalize {} {
+    if {![catch {detailed_placement -max_displacement {20 4}}]} { return }
     if {![catch {detailed_placement -max_displacement {40 10}}]} { return }
     puts "OF_ECO_DPL_RETRY: {40 10} tight, retrying {150 60}..."
     if {![catch {detailed_placement -max_displacement {150 60}}]} { return }
@@ -340,6 +354,48 @@ if {$eco_mode ne "power"} {
     read_spef -corner wc $spef_wc_si
     read_spef -corner bc $spef_bc_si
     of_eco_r2r_stat "POST_SETUP_DPL"
+
+    # Optional OpenFusion v1.2 live-SPEF critical sizer / pin-swap / debuffer / spatial cloner
+    if {$do_clone && [file exists [file join $script_dir "of_crit_clone.tcl"]]} {
+        source [file join $script_dir "of_crit_clone.tcl"]
+        of_clone_crit_drivers -slack_thresh 0.05 -min_fanout 8 -max_trials 30 -rc_mode -global_routing
+        of_eco_legalize
+        read_spef -corner wc $spef_wc_si
+        read_spef -corner bc $spef_bc_si
+        of_eco_r2r_stat "POST_CRIT_CLONE"
+    }
+    if {$do_csizer || $do_pswap || $do_cdebuf} {
+        set env(OF_RSZ_CONE_POWER_RECOVERY) 1
+        set env(OF_RSZ_SKIP_STOCK_RECOVER) 1
+        set env(OF_RSZ_SKIP_UNBUF) 1
+        set env(OF_RSZ_PRESERVE_SPEF) 1
+        set env(OF_RSZ_CRIT_SIZER_SPEF) $do_csizer
+        set env(OF_RSZ_PIN_SWAP) $do_pswap
+        set env(OF_RSZ_CRIT_DEBUFFER) $do_cdebuf
+        catch { repair_timing -recover_power 50 } err_cs
+        if {$err_cs ne ""} { puts "OF_ECO_WARN_CRIT_SPEF: $err_cs" }
+        set env(OF_RSZ_CRIT_SIZER_SPEF) 0
+        set env(OF_RSZ_PIN_SWAP) 0
+        set env(OF_RSZ_CRIT_DEBUFFER) 0
+        set env(OF_RSZ_SKIP_STOCK_RECOVER) 0
+        set env(OF_RSZ_SKIP_UNBUF) 0
+        set env(OF_RSZ_PRESERVE_SPEF) 0
+        of_eco_legalize
+        read_spef -corner wc $spef_wc_si
+        read_spef -corner bc $spef_bc_si
+        of_eco_r2r_stat "POST_CRIT_SPEF"
+    }
+    if {$do_pr_ccd && [llength [info commands of_run_postroute_ccd]] > 0} {
+        set env(OF_CTS_USEFUL_SKEW) 1
+        set env(OF_CTS_CCD_EXACT_GRAPH) 1
+        set env(OF_CTS_CCD_PRESERVE_SPEF) 1
+        catch { of_run_postroute_ccd } err_ccd
+        if {$err_ccd ne ""} { puts "OF_ECO_WARN_CCD: $err_ccd" }
+        of_eco_legalize
+        read_spef -corner wc $spef_wc_si
+        read_spef -corner bc $spef_bc_si
+        of_eco_r2r_stat "POST_ROUTE_CCD"
+    }
 }
 
 if {$do_cond && $eco_mode ne "speed"} {
@@ -377,7 +433,12 @@ if {$hw_cur < $hmargin || $hnve_cur > 0} {
 }
 
 set elev_file [file join $out_dir "eco_elevate_nets.txt"]
-set elevated_nets [of_elevate_si_victims $si_rpt_wc $elev_n $upper_lyrs $elev_file]
+if {$do_mt_ndr && [file exists [file join $script_dir "of_multitier_ndr.tcl"]]} {
+    source [file join $script_dir "of_multitier_ndr.tcl"]
+    set elevated_nets [of_apply_multitier_ndr -si_report $si_rpt_wc -out_elevate_file $elev_file]
+} else {
+    set elevated_nets [of_elevate_si_victims $si_rpt_wc $elev_n $upper_lyrs $elev_file]
+}
 if {[llength $elevated_nets] > 0} {
     set env(OF_GRT_ELEVATE_NETS_FILE) $elev_file
     set env(OF_GRT_ELEVATE_MIN_LAYER) $elev_min_l

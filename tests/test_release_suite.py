@@ -6,9 +6,9 @@ Runs zero-PDK unit tests covering:
   2. Miller-SI (`openfusion/sta_pex/of_si_miller.py`) canonical-order *CAP window
      overlap, victim/aggressor orientation, and MCF = 1 +/- k_SI math
   3. SPEF correlation auditor (`openfusion/sta_pex/of_audit_spef_corr.py`)
-  4. OpenROAD 26Q2 C++ 12-file PDK-agnostic patch manifest (verifying zero
+  4. OpenROAD 26Q2 C++ 19-file PDK-agnostic patch manifest (verifying zero
      foundry-DRC / FlexPA / FlexDR_init / FlexGC / frAccess code)
-  5. Python syntax & local markdown link integrity
+  5. PDK-agnostic Tcl library syntax & local markdown link integrity
 """
 import ast
 import re
@@ -53,17 +53,24 @@ class TestReleaseIntegrity(unittest.TestCase):
         touched = set(re.findall(r"^diff --git a/(\S+) b/\S+", text, re.MULTILINE))
         expected = {
             "src/cts/include/cts/TritonCTS.h",
+            "src/cts/src/HTreeBuilder.cpp",
             "src/cts/src/LatencyBalancer.cpp",
             "src/cts/src/TritonCTS.cpp",
+            "src/cts/src/TritonCTS.i",
             "src/drt/src/io/io.cpp",
+            "src/est/include/est/EstimateParasitics.h",
             "src/est/src/EstimateParasitics.cpp",
             "src/gpl/src/initialPlace.cpp",
             "src/gpl/src/nesterovBase.cpp",
             "src/gpl/src/nesterovBase.h",
             "src/gpl/src/nesterovPlace.cpp",
+            "src/gpl/src/timingBase.cpp",
+            "src/gpl/src/timingBase.h",
             "src/grt/src/GlobalRouter.cpp",
+            "src/rsz/src/Rebuffer.cc",
             "src/rsz/src/RecoverPower.cc",
             "src/rsz/src/RecoverPower.hh",
+            "src/rsz/src/RepairDesign.cc",
         }
         self.assertEqual(touched, expected, f"Unexpected patch file set: {touched ^ expected}")
         # Confirm ZERO foundry-DRC / multi-cut PA files or flags exist in the public patch
@@ -80,14 +87,34 @@ class TestReleaseIntegrity(unittest.TestCase):
             self.assertNotIn(forbidden, text, f"Forbidden DRC token leaked into patch: {forbidden}")
         # Confirm PDK-agnostic algorithmic env hooks are present and default-off
         for flag in (
+            "OF_CTS_MAX_TREE_DEPTH",
             "OF_CTS_MAX_DELAYBUF_PAD",
             "OF_CTS_SKEW_DEADBAND_NS",
+            "OF_CTS_CCD_EXACT_GRAPH",
+            "OF_CTS_CCD_PRESERVE_SPEF",
+            "OF_GPL_CRIT_CHAIN",
+            "OF_GPL_BRANCH_PRESSURE",
             "OF_RSZ_BOOL_REMAP",
             "OF_RSZ_CONDENSE_BUFS",
+            "OF_RSZ_CRIT_SIZER_SPEF",
+            "OF_RSZ_PIN_SWAP",
+            "OF_RSZ_CRIT_DEBUFFER",
+            "OF_RSZ_LOAD_SLEW_RESIZE_FIRST",
+            "OF_RSZ_REBUFFER_CRIT_SLACK_NS",
             "OF_GRT_ELEVATE_NETS_FILE",
             "OF_DRT_ECO_INCR",
         ):
             self.assertIn(flag, text, f"Missing algorithmic env hook: {flag}")
+        # Confirm new PDK-agnostic Tcl library modules exist and have balanced braces
+        for tcl_rel in (
+            "openfusion/pnr/of_multitier_ndr.tcl",
+            "openfusion/pnr/of_crit_clone.tcl",
+            "openfusion/pnr/of_postroute_eco.tcl",
+        ):
+            tp = REPO_ROOT / tcl_rel
+            self.assertTrue(tp.is_file(), f"Missing Tcl library module: {tcl_rel}")
+            t_txt = tp.read_text(encoding="utf-8")
+            self.assertEqual(t_txt.count("{"), t_txt.count("}"), f"Unbalanced braces in {tcl_rel}")
 
     def test_04_miller_si_end_to_end_synthetic_spef(self) -> None:
         miller_py = REPO_ROOT / "openfusion" / "sta_pex" / "of_si_miller.py"

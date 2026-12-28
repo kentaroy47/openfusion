@@ -40,10 +40,10 @@
 | Stage | Key Capabilities | Code Location |
 |---|---|---|
 | **RTL Datapath & Auto-ICG Synthesis** | Arithmetic hoisting, late-addend shift-transparent FMA (`(A×B)<<k + C`), compound late-complement prefix adder (`\|A ± B\|`), Modified Radix-4 Booth / Dadda CSA + Kogge-Stone parallel-prefix adder, and automatic clock-gate (ICG) inference (`4/4` Yosys SAT-proven) | [`openfusion/synth/`](openfusion/synth/) |
-| **Placement & In-Place Resynthesis (`gpl` / `rsz`)** | Dead-zoned ICG-to-sink attraction, virtual-only high-overflow placement, in-place `FuncExpr` Boolean cut & inverter-phase remapping (self-verified truth tables), guarded directional-NLDM batched buffer condensation, and all-cone safe power recovery | [`patches/`](patches/README.md) (`src/gpl`, `src/rsz`, `src/est`) |
-| **Clock Tree & Useful-Skew CCD (`cts`)** | Deadband structural clock-skew balancing, bottom-up Liberty-slew clock/ICG downsizing, and bounded useful-skew concurrent clock-data (CCD) optimization with leaf-`clkbuf` subdomain splitting, shared-tree hoisting, and 4-pass TNS relaxation | [`patches/`](patches/README.md) (`src/cts`) |
-| **Upper-Layer Elevation & Incremental ECO (`grt` / `drt`)** | Critical crosstalk-victim upper-layer elevation paired with an upper-layer `2×`-spacing non-default rule (NDR), surgical net-halo incremental ECO wire preservation, and partial-NDR writer null-safety fix | [`patches/`](patches/README.md) (`src/grt`, `src/drt/io`) |
-| **Coupled PEX, Miller-SI STA & Closed-Loop ECO** | `OpenRCX` 2.5D coupled SPEF → canonical `*CAP` timing-window Miller coupling factor (`1 ± k_SI`), reg-to-reg focused sizing/pin-swap, same-pin-geometry halo preservation, and fresh-PEX rollback guard | [`openfusion/sta_pex/`](openfusion/sta_pex/), [`openfusion/pnr/`](openfusion/pnr/) |
+| **Placement & In-Place Resynthesis (`gpl` / `rsz`)** | Dead-zoned ICG-to-sink attraction, critical-path chain attraction & branch-pressure timing weighting, virtual-only high-overflow placement, in-place `FuncExpr` Boolean cut & inverter-phase remapping, live-SPEF critical sizer, exact critical pin-swap, critical debuffer & self-load fix, resize-first load-slew repair, anti-bloat rebuffer guard, batched buffer condensation, and all-cone safe power recovery | [`patches/`](patches/README.md) (`src/gpl`, `src/rsz`, `src/est`) |
+| **Clock Tree & Useful-Skew CCD (`cts`)** | Shallow H-tree depth/leaf caps, deadband structural clock-skew balancing, bottom-up Liberty-slew clock/ICG downsizing, and exact-graph bounded useful-skew CCD (`of_run_postroute_ccd`) with leaf-`clkbuf` / sub-bank / hold splitting, live-SPEF preservation, shared-tree hoisting, and 4-pass TNS relaxation | [`patches/`](patches/README.md) (`src/cts`) |
+| **Upper-Layer Elevation & Incremental ECO (`grt` / `drt`)** | Critical crosstalk-victim upper-layer elevation paired with PDK-agnostic 4-tier `1W` spacing NDRs (`of_multitier_ndr.tcl`), surgical net-halo incremental ECO wire preservation with dynamic halo reload, and upstream `GlobalRouter` / `drt::io::Writer` crash/null-safety fixes | [`patches/`](patches/README.md) (`src/grt`, `src/drt/io`), [`openfusion/pnr/`](openfusion/pnr/) |
+| **Coupled PEX, Miller-SI STA & Closed-Loop ECO** | `OpenRCX` 2.5D coupled SPEF → canonical `*CAP` timing-window Miller coupling factor (`1 ± k_SI`), reg-to-reg focused live-SPEF sizing/pin-swap/debuffer/spatial driver cloning (`of_crit_clone.tcl`), post-route CCD, same-pin-geometry halo preservation, and fresh-PEX rollback guard | [`openfusion/sta_pex/`](openfusion/sta_pex/), [`openfusion/pnr/`](openfusion/pnr/) |
 
 ### Positioning vs. Existing Open-Source & Agentic EDA
 
@@ -126,32 +126,37 @@ As a secondary cross-node check, the same PDK-agnostic OpenFusion synthesis, CTS
 |---|---|---:|---:|
 | **Ibex RV32IMC** (`14k` cells) | **Commercial Reference** | **`1.00×`** / **`1.00×`** | **`1.00×`** / **`1.00×`** |
 | | Stock `Yosys + OpenROAD` | `0.81×` / `1.85×` | `0.43×` / `7.10×` |
-| | **OpenFusion** | **`1.002×`** / **`1.48×`** | **`0.75×`** (`1.73×` vs. Stock) / **`1.74×`** (`-75.5%` vs. Stock) |
+| | **OpenFusion** | **`1.012×`** / **`1.21×`** | **`0.75×`** (`1.73×` vs. Stock) / **`1.74×`** (`-75.5%` vs. Stock) |
 | **CV32E40P + FPU** (`50k` cells) | **Commercial Reference** | **`1.00×`** / **`1.00×`** | **`1.00×`** / **`1.00×`** |
 | | Stock `Yosys + OpenROAD` | `0.71×` / `2.01×` | `0.28×` / `5.64×` |
-| | **OpenFusion** | **`0.83×`** (`+16%` vs. Stock) / **`1.55×`** | **`0.51×`** (`1.80×` vs. Stock) / **`2.09×`** (`-63.0%` vs. Stock) |
+| | **OpenFusion** | **`0.947×`** (`+33%` vs. Stock) / **`1.61×`** *(low-power mode `1.37×`)* | **`0.51×`** (`1.80×` vs. Stock) / **`2.09×`** (`-63.0%` vs. Stock) |
 
 - **Out-of-Sample Pure-OSS PEX / Miller-SI Correlation**: Calibrated once on Ibex (`14.3k` nets) and evaluated out-of-sample on 50k-cell CV32E40P (`55.8k–73.2k` nets), `OpenRCX` achieved $C_{\text{total}}$ Pearson **`r = 0.987–0.991`** and $R_{\text{total}}$ **`r = 0.997–0.9999`**, while `OpenFusion-STA` (`1 ± k_SI`) cut worst-case coupled STA error **`2.5×–16×`** vs. stock grounded OpenSTA. All OpenFusion layouts passed `100%` post-route formal LEC.
-- **Candid Gap Summary**: On scalar RISC-V (`Ibex`), OpenFusion matches commercial P&R timing (`1.002×`), while commercial suites still lead on **clock-network dynamic power** (`1.48–1.55×` total power gap, driven by unbanked ICG trays and lack of multi-bit flip-flops `MBFF`) and **deep single-cycle IEEE-754 FMA closure** (`0.83×` P&R-only / `0.51×` full RTL-to-GDS on 50k CV32E40P)—tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md).
+- **Candid Gap Summary**: On scalar RISC-V (`Ibex`), OpenFusion exceeds commercial P&R timing (`1.012×`) while cutting power to `1.21×`; on 50k `CV32E40P + FPU`, OpenFusion reaches **`0.947×`** of commercial P&R Fmax (`+33%` over stock OpenROAD). Commercial suites still lead on **clock-network dynamic power** (`1.21–1.61×` total power gap, driven by unbanked ICG trays and lack of multi-bit flip-flops `MBFF`) and the final **~5% deep single-cycle IEEE-754 FMA** P&R margin (plus RTL-to-GDS synthesis)—tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ---
 
 <a id="configuration--environment-variables"></a>
 ## Configuration & Environment Variables
 
-All C++ extensions in [`patches/openroad_26q2_openfusion.patch`](patches/openroad_26q2_openfusion.patch) (`12` files, `+2,742 / -15` lines, BSD-3-Clause) are **100% PDK-agnostic** and default to `0` (bit-identical to stock OpenROAD 26Q2):
+All C++ extensions in [`patches/openroad_26q2_openfusion.patch`](patches/openroad_26q2_openfusion.patch) (`19` files, `+5,870 / -27` lines, BSD-3-Clause) are **100% PDK-agnostic** and default to `0` (bit-identical to stock OpenROAD 26Q2):
 
 | Variable | Default | Subsystem | Description |
 |---|---:|---|---|
-| `OF_GPL_ICG_WEIGHT` / `OF_GPL_ICG_DEADZONE_UM` | `0` / `14.0` | `gpl` | Dead-zoned ICG-to-sink attraction force during Nesterov placement |
+| `OF_GPL_ICG_WEIGHT` / `OF_GPL_ICG_DEADZONE_UM` | `0` / `14.0` | `gpl` | Dead-zoned ICG-to-sink attraction force during Nesterov placement (`OF_GPL_ICG_SUBSTR`) |
+| `OF_GPL_CRIT_CHAIN` / `OF_GPL_BRANCH_PRESSURE` | `0` / `0` | `gpl` | Critical-path chain attraction (`OF_GPL_CRIT_PAIRS_FILE`) and branch-pressure timing weighting |
 | `OF_GPL_KEEP_RESIZE_OVERFLOW` | `1.0` *(stock)* | `gpl` | Virtual-only timing placement threshold (`0.0` = virtual-only, eliminates early buffer bloat) |
+| `OF_CTS_MAX_TREE_DEPTH` / `OF_CTS_MAX_LEAF_SINKS` | stock | `cts` | Shallow high-drive H-tree depth & leaf fanout caps (`HTreeBuilder`) |
 | `OF_CTS_MAX_DELAYBUF_PAD` / `OF_CTS_SKEW_DEADBAND_NS` | `0` / `0.16` | `cts` | Deadband structural clock-skew balancing (eliminates unnecessary hold-buffer bloat) |
-| `OF_CTS_DOWNSIZE_CLK` / `OF_CTS_CAP_MULT` | `0` / `1.45` | `cts` | Bottom-up Liberty-slew clock/ICG downsizing (`OF_CTS_CLKBUF_LIST`) |
-| `OF_CTS_USEFUL_SKEW` | `0` | `cts` | Bounded native useful-skew CCD (`OF_CTS_CCD_LEAF_SUBDOMAINS=1`, `OF_CTS_CCD_TNS_PASS=1`) |
+| `OF_CTS_DOWNSIZE_CLK` / `OF_CTS_CAP_MULT` | `0` / `1.45` | `cts` | Bottom-up Liberty-slew clock/ICG downsizing (`OF_CTS_CLKBUF_LIST`, `OF_CTS_ICG_MAX_SLEW_PS`) |
+| `OF_CTS_USEFUL_SKEW` / `OF_CTS_CCD_EXACT_GRAPH` | `0` / `0` | `cts` | Bounded exact-graph useful-skew CCD (`OF_CTS_CCD_LEAF_SUBDOMAINS`, `OF_CTS_CCD_SUBBANK_SPLIT`, `OF_CTS_CCD_HOLD_SPLIT`, `OF_CTS_CCD_PRESERVE_SPEF`, `of_run_postroute_ccd`) |
+| `OF_RSZ_CRIT_SIZER_SPEF` / `OF_RSZ_PIN_SWAP` | `0` / `0` | `rsz` | Live-SPEF critical-path cell sizer (`OF_RSZ_PRESERVE_SPEF`) and exact `FuncExpr` critical pin-swapper |
+| `OF_RSZ_CRIT_DEBUFFER` / `OF_RSZ_CRIT_SELFLOAD_FIX` | `0` / `0` | `rsz` | Guarded critical-path redundant buffer removal and self-load driver trimming |
+| `OF_RSZ_LOAD_SLEW_RESIZE_FIRST` / `OF_RSZ_REBUFFER_CRIT_SLACK_NS` | `0` / off | `rsz` | Resize-first load-slew cleanup (`RepairDesign`) and low-gain/off-critical repeater bloat guard (`Rebuffer`) |
 | `OF_RSZ_BOOL_REMAP` / `OF_RSZ_CONDENSE_BUFS` | `0` / `0` | `rsz` | In-place `FuncExpr` Boolean cut & inverter remapping + batched directional-NLDM buffer condensation |
-| `OF_RSZ_CONE_POWER_RECOVERY` | `0` | `rsz` | All-cone off-critical safe downsizing (`OF_RSZ_D0_ENABLE`, `OF_RSZ_MIN_DRIVE_SUBSTR`) |
-| `OF_GRT_ELEVATE_NETS_FILE` / `OF_GRT_ELEVATE_MIN_LAYER` | `""` / `4` | `grt` | Critical / Miller-SI victim upper-layer elevation (paired with upper-layer `2×`-spacing NDR) |
-| `OF_DRT_ECO_INCR` / `OF_DRT_ECO_HALO_NETS_FILE` | `0` / `""` | `drt/io` | Surgical net-halo incremental ECO wire preservation + partial-NDR writer null-safety fix |
+| `OF_RSZ_CONE_POWER_RECOVERY` | `0` | `rsz` | All-cone off-critical safe downsizing (`OF_RSZ_D0_ENABLE`, `OF_RSZ_MIN_DRIVE_SUBSTR`, `OF_RSZ_DOWNSIZE_IN_PLACE`) |
+| `OF_GRT_ELEVATE_NETS_FILE` / `OF_GRT_ELEVATE_MIN_LAYER` | `""` / `4` | `grt` | Critical / Miller-SI victim upper-layer elevation with dynamic file reload + `mergeNetsRouting` null-safety fix |
+| `OF_DRT_ECO_INCR` / `OF_DRT_ECO_HALO_NETS_FILE` | `0` / `""` | `drt/io` | Surgical net-halo incremental ECO wire preservation with dynamic reload + partial-NDR writer null-safety fix |
 
 ---
 
@@ -162,8 +167,8 @@ All C++ extensions in [`patches/openroad_26q2_openfusion.patch`](patches/openroa
 ├── openfusion/
 │   ├── synth/               # Arith Hoist, Shift-Transparent FMA + Compound Prefix CSA, Kogge-Stone Adder, Auto-ICG
 │   ├── sta_pex/             # 2.5D OpenRCX wrapper, timing-window Miller-SI (of_si_miller.py), SPEF correlation auditor
-│   └── pnr/                 # PDK-agnostic post-route Miller-SI ECO (with surgical halo mode & rollback guard) + OpenDB helpers
-├── patches/                 # Optional OpenROAD 26Q2 C++ patch (12 PDK-agnostic files, BSD-3-Clause, 100% default-off)
+│   └── pnr/                 # PDK-agnostic post-route Miller-SI ECO, 4-tier 1W NDR (of_multitier_ndr.tcl), spatial cloner (of_crit_clone.tcl), OpenDB helpers
+├── patches/                 # Optional OpenROAD 26Q2 C++ patch (19 PDK-agnostic files, BSD-3-Clause, 100% default-off)
 ├── skills/openfusion-pnr/   # Distilled surgical P&R & ECO operating manual (SKILL.md) for engineers & LLM agents
 ├── benchmarks/sky130hd/     # Primary reproducible Ibex & CV32E40P RTL, SDCs, scripts, 4/4 Yosys SAT proofs & CSVs
 ├── tests/                   # Zero-PDK unittest verification suite (Miller-SI math, patch manifest, links, NDA/EULA gate)
@@ -188,11 +193,11 @@ All C++ extensions in [`patches/openroad_26q2_openfusion.patch`](patches/openroa
 <a id="japanese-summary"></a>
 ## 日本語概要
 
-**OpenFusion** は、既存のオープンソース EDA（`Yosys` + `OpenROAD 26Q2` + `OpenRCX` + `OpenSTA`）を置き換えるのではなく、**RTL 無改変のまま**物理合成・自動クロックゲーティング・Useful-Skew CTS・インプレース論理再マップ・クロストーク（Miller-SI）込み PEX/STA・局所再配線 ECO をドロップイン追加するフレームワークです。すべての C++ 拡張（`patches/`、12 ファイル・BSD-3-Clause）は **100% PDK 非依存・デフォルト無効**（`OF_*` フラグ制御）です。
+**OpenFusion** は、既存のオープンソース EDA（`Yosys` + `OpenROAD 26Q2` + `OpenRCX` + `OpenSTA`）を置き換えるのではなく、**RTL 無改変のまま**物理合成・自動クロックゲーティング・Useful-Skew CTS・実 SPEF クリティカルサイジング／ピン入替・インプレース論理再マップ・クロストーク（Miller-SI）込み PEX/STA・多階層 1W 間隔 NDR・局所再配線 ECO をドロップイン追加するフレームワークです。すべての C++ 拡張（`patches/`、19 ファイル・BSD-3-Clause）は **100% PDK 非依存・デフォルト無効**（`OF_*` フラグ制御）です。
 
 - **メイン公開ベンチマーク（100% オープン再現可能な SkyWater SKY130HD）**：
   - **配線後フル RTL-to-GDS（`Ibex RV32IMC`・`OpenRCX`＋Miller-SI PEX RC）**：Stock `Yosys + OpenROAD` 比で詳細配線時間を **`91.9×` 高速化（`9時間27分 → 6分10秒`）** しつつ **OpenROAD DRV `7 → 0`**、セル面積 **`-17.2%`**・配線長 **`-19.5%`**、TT Fmax **`+47.9%`（Base `62.4 → 92.3 MHz`） / `+43.3%`（Miller-SI `56.6 → 81.1 MHz`）**、TNS **`-93.8%`**、総電力 **`-38.7%`（`143.0 → 87.6 mW`）・Seq+Clk 電力 `-78.0%`** を達成。
   - **プリレイアウト合成（スケマ・ゼロ配線 OpenSTA）**：`Ibex` で Fmax **`2.37×`**（TT `45.7 → 108.3 MHz`）・Seq+Clk 電力 **`-75%`**、`50k CV32E40P + FPU` で Fmax **`1.72×`**・論理段数 **`-32%`**・総電力 **`-60%`**（全 4 種の合成変換を Yosys SAT で形式証明済み）。
 - **匿名 65 nm バルク CMOS での参考検証（タイミング／電力の正規化比のみ）**：
-  - 商用基準フローを `1.00×` とした配線後カップリング付き PEX RC+SI 正規化比で、**同一ネットリスト P&R** では `Ibex` **`1.002×` Fmax / `1.48×` 電力**（Stock `0.81× / 1.85×`）、5万セル `CV32E40P + FPU` **`0.83×` Fmax / `1.55×` 電力**（Stock `0.71× / 2.01×`）。**フル RTL-to-GDS** では Stock 比 **`1.73–1.80×` Fmax**・電力 **`-63% 〜 -75.5%`**。`OpenRCX` 総容量相関 **`r = 0.987–0.991`**、Miller-SI 誤差を Stock OpenSTA 比 **`2.5×–16×`** 縮小。
-  - クロック系動的電力（マルチビット FF・ICG バンク密配置の欠如）と 5万セル単サイクル FMA のタイミング差は今後の課題として [`docs/ROADMAP.md`](docs/ROADMAP.md) に整理しています。
+  - 商用基準フローを `1.00×` とした配線後カップリング付き PEX RC+SI 正規化比で、**同一ネットリスト P&R** では `Ibex` **`1.012×` Fmax / `1.21×` 電力**（Stock `0.81× / 1.85×`）、5万セル `CV32E40P + FPU` **`0.947×` Fmax（Stock 比 `+33%`） / `1.61×` 電力**（省電力モード `1.37×`、Stock `0.71× / 2.01×`）。**フル RTL-to-GDS** では Stock 比 **`1.73–1.80×` Fmax**・電力 **`-63% 〜 -75.5%`**。`OpenRCX` 総容量相関 **`r = 0.987–0.991`**、Miller-SI 誤差を Stock OpenSTA 比 **`2.5×–16×`** 縮小。
+  - クロック系動的電力（マルチビット FF・ICG バンク密配置の欠如）と 5万セル単サイクル FMA の残り約 5% のタイミング差は今後の課題として [`docs/ROADMAP.md`](docs/ROADMAP.md) に整理しています。

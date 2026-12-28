@@ -41,8 +41,12 @@ description: "Surgical PDK-agnostic engineering playbook for closing timing, clo
   - `OF_RSZ_BOOL_REMAP=1` collapses `1–4`-input off-critical cuts (`slack >= 0.30 ns`, 4-input only for `slack >= 0.85 ns`) and absorbs single-fanout inverters in-place with drive-strength preservation and exact truth-table self-verification before every netlist mutation.
   - `OF_RSZ_CONDENSE_BUFS=1` strips redundant buffers in cone-disjoint 24-buffer batches with directional NLDM delay checks and automatic binary-search rollback on WNS/hold/slew regression.
 
-### D. Critical Victim Upper-Layer `2S` NDR Elevation (`T2.3`)
-- **Never apply `2S` wide spacing on lower pin-access layers (`M1–M3`)** (breaks standard-cell pin escape). Instead, create an upper-layer-only 2-track NDR (e.g., `M4+` = `2×` track pitch spacing, lower layers default spacing) and list Top-60 to Top-150 critical long Miller-SI victim nets in `OF_GRT_ELEVATE_NETS_FILE` (`OF_GRT_ELEVATE_MIN_LAYER=4`).
+### D. Multi-Tier `1W` Spacing NDR & Upper-Layer Elevation (`of_multitier_ndr.tcl`)
+- **Never apply `4S/5S` ultra-wide spacing on congested lower routing layers (`L1–L3`)** (causes multi-hour detailed-route stubborn-tile stalls). Instead, use `openfusion/pnr/of_multitier_ndr.tcl` to cap `5S` to top layers (`>= L5`, ~25 long high-SI victims), `4S/3S` to mid-upper layers (`>= L4`), and `2S` to `>= L3`, keeping standard `1W` wire width across all tiers.
+
+### E. Live-SPEF Critical Sizer, Exact Pin-Swap, Spatial Driver Cloning & Post-Route CCD
+- On routed designs with live Miller-SI SPEFs loaded, enable `OF_RSZ_PRESERVE_SPEF=1` with `OF_RSZ_CRIT_SIZER_SPEF=1`, `OF_RSZ_PIN_SWAP=1`, and `OF_RSZ_CRIT_DEBUFFER=1` (or pass `ECO_CRIT_SIZER_SPEF=1 ECO_PIN_SWAP=1 ECO_CLONE_DRIVERS=1` to `of_postroute_eco.tcl`) to size/permute/clone critical cones directly on real coupled RC without losing SPEF annotations.
+- When running post-route useful-skew CCD (`of_run_postroute_ccd`), set `OF_CTS_CCD_EXACT_GRAPH=1` and `OF_CTS_CCD_PRESERVE_SPEF=1` so skew balancing operates on exact post-route timing arcs.
 
 ---
 

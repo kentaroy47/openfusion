@@ -58,10 +58,10 @@ Per [`RELEASE_SCOPE.md`](RELEASE_SCOPE.md), **only dimensionless normalized post
 |---|---|---:|---:|
 | **Ibex RV32IMC** (`14k` cells) | **Commercial P&R** *(Ref)* | `1.00×` | **`1.00×`** |
 | | Stock OpenROAD 26Q2 | `0.81×` | `1.85×` |
-| | **OpenFusion P&R + Miller-SI ECO** | **`1.002×`** | **`1.48×`** (`-20%` vs. Stock) |
+| | **OpenFusion P&R + Miller-SI ECO** | **`1.012×`** (`+25%` vs. Stock) | **`1.21×`** (`-34%` vs. Stock) |
 | **CV32E40P + FPU** (`50k` cells) | **Commercial P&R** *(Ref)* | **`1.00×`** | **`1.00×`** |
 | | Stock OpenROAD 26Q2 | `0.71×` | `2.01×` |
-| | **OpenFusion P&R + Miller-SI ECO** | **`0.83×`** (`+16%` vs. Stock) | **`1.55×`** (`-23%` vs. Stock) |
+| | **OpenFusion P&R + Miller-SI ECO** | **`0.947×`** (`+33%` vs. Stock) | **`1.61×`** *(`1.37×` low-power mode; `-20% to -32%` vs. Stock)* |
 
 ### Table 2B — Full RTL-to-GDS Comparison (Unmodified Verilog RTL → Post-Route Coupled PEX RC+SI)
 
@@ -93,4 +93,4 @@ Calibrated **once** on `Ibex` (`14.3k` nets) and evaluated **100% out-of-sample*
   2. `SAT_PROOF_BOOTH4_DADDA_MAC`: Signed & unsigned Modified Radix-4 Booth + Dadda CSA bit-heap (`0` counterexamples).
   3. `SAT_PROOF_AUTO_ICG_SEQ`: Sequential `clk2fflogic` equivalence of `yosys_auto_icg.py` gated register banks (`0` counterexamples).
   4. `SAT_PROOF_FMA_SHIFT_COMPOUND`: Shift-transparent FMA `(A×B)<<2 + addend + ci` + parallel late-complement `-sum` and standalone `|A ± B|` (`0` counterexamples).
-- **Automated Release Suite (`make test`)**: Verifies static NDA/EULA/DRC hygiene across both working tree and full git commit history (`0` hits), Python syntax across all scripts, 12-file PDK-agnostic OpenROAD 26Q2 patch manifest, synthetic canonical `*CAP` Miller-SI math, and local markdown link integrity.
+- **Automated Release Suite (`make test`)**: Verifies static NDA/EULA/DRC hygiene across both working tree and full git commit history (`0` hits), Python syntax across all scripts, 19-file PDK-agnostic OpenROAD 26Q2 patch manifest, PDK-agnostic Tcl library modules (`of_multitier_ndr.tcl`, `of_crit_clone.tcl`, `of_postroute_eco.tcl`), synthetic canonical `*CAP` Miller-SI math, and local markdown link integrity.
